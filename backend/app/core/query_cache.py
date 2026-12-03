@@ -15,6 +15,9 @@ Design:
   - TTL: caller-suggested, hard-capped at MAX_TTL (4h). Entries also register
     in a per-tag "expires" sorted set so the tag index self-cleans instead of
     leaking keys forever.
+  - Encryption at rest: payloads are sealed with app.security.crypto
+    (AAD "redis.query_cache", compress-then-encrypt) when ENCRYPTION_KEYS is
+    set; an entry that fails to decrypt (e.g. its key was retired) is a miss.
   - Metrics: hits/misses/errors exported to Prometheus for the admin
     dashboard; stats() returns the same numbers for the REST surface.
     bytes_written_total is a cumulative write counter (entries expire on
@@ -42,6 +45,7 @@ _NEXT_CONNECT_AT = 0.0  # monotonic; connect attempts are skipped before this
 MAX_TTL = 4 * 3600  # hard cap — nothing lives longer than 4 hours
 _PREFIX = "cg"
 _MAGIC_COMPRESSED = b"Z1:"
+_AAD = "redis.query_cache"
 
 # in-process stats (mirrored to prometheus lazily)
 _STATS = {"hits": 0, "misses": 0, "errors": 0, "sets": 0, "tag_invalidations": 0, "bytes_written_total": 0}
@@ -118,6 +122,9 @@ def cache_get(tool: str, args: dict) -> dict | None:
         if raw is None:
             _bump("misses")
             return None
+        from app.security.crypto import decrypt_bytes
+
+        raw = decrypt_bytes(raw, _AAD)
         if raw.startswith(_MAGIC_COMPRESSED):
             raw = zlib.decompress(raw[len(_MAGIC_COMPRESSED):])
         _bump("hits")
@@ -138,6 +145,9 @@ def cache_set(tool: str, args: dict, payload: dict, ttl: int = 300, tags: list[s
         compressed = _MAGIC_COMPRESSED + zlib.compress(data, level=6)
         # store compressed only when it actually wins
         blob = compressed if len(compressed) < len(data) else data
+        from app.security.crypto import encrypt_bytes
+
+        blob = encrypt_bytes(blob, _AAD)
         client.set(key, blob, ex=ttl)
         for tag in tags or []:
             tag_key = _tag_key(tag)

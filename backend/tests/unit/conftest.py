@@ -34,6 +34,10 @@ if not os.environ.get("CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS"):
         "WEAVIATE_URL", "WEAVIATE_API_KEY", "WEAVIATE_GRPC_ENABLED",
         "REDIS_URL",
         "T2V_INFERENCE_URL",
+        # encryption at rest: tests run in passthrough unless a test installs
+        # its own keyring (app.security.crypto.set_keyring)
+        "ENCRYPTION_KEYS", "ENCRYPTION_KEYS_FILE", "ENCRYPTION_ACTIVE_KEY",
+        "BLIND_INDEX_KEYS", "BLIND_INDEX_KEYS_FILE", "BLIND_INDEX_ACTIVE_KEY",
         *[k for k in os.environ if k.startswith("SMTP_")],
     ):
         os.environ.pop(var, None)
@@ -55,5 +59,9 @@ if not os.environ.get("CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS"):
     os.environ["SMTP_PASSWORD"] = ""
     os.environ["SMTP_FROM"] = ""
     os.environ["SMTP_TO"] = "[]"
+    # .env could carry real keys — pin them empty (passthrough keyring)
+    for var in ("ENCRYPTION_KEYS", "ENCRYPTION_KEYS_FILE", "BLIND_INDEX_KEYS", "BLIND_INDEX_KEYS_FILE",
+                "ENCRYPTION_ACTIVE_KEY", "BLIND_INDEX_ACTIVE_KEY", "WEAVIATE_API_KEY"):
+        os.environ[var] = ""
     # fail-closed auth paths key off ENVIRONMENT; compose sets production
     os.environ["ENVIRONMENT"] = "local"

@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
-JOB_KINDS = ("full_rebuild", "semantic_rebuild", "incremental_ingest", "replay", "rollback")
+JOB_KINDS = ("full_rebuild", "semantic_rebuild", "incremental_ingest", "replay", "rollback", "rotate_keys")
 JOB_STATUSES = ("queued", "running", "done", "failed")
 
 

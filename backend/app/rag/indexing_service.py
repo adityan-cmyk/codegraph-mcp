@@ -1307,6 +1307,9 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
     # tree-sitter-language files: their edges come from resolved refs, not
     # the Rust regex builder below
     lang_extractions: dict = {}
+    from app.rag.languages import http_links
+
+    http_scanner = http_links.make_scanner(adapters)  # None when CODEGRAPH_HTTP_LINKS=false
 
     for file_path in rust_files + sql_files:
         relative_path = file_path.relative_to(target_path).as_posix()
@@ -1319,6 +1322,8 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
         extraction = _extract_file(relative_path, source, adapters)
         chunks, extractor_edges = extraction.chunks, extraction.edges
         all_chunks.extend(chunks)
+        if http_scanner is not None:
+            http_scanner.add_file(relative_path, source, extraction)
         sql_edges.extend(extractor_edges)
         if extraction.refs is not None:
             lang_extractions[relative_path] = extraction
@@ -1344,6 +1349,8 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
             for sid, modes in uses_with_modes
         )
     graph_edges.extend(_language_edges(lang_extractions, all_chunks))
+    # cross-language client -> route-handler CALLS (usage mode http_route)
+    graph_edges.extend(http_links.safe_link(http_scanner, all_chunks))
 
     # SQL structure: migration touches table, column belongs to table, and
     # sea-orm entity fields map to same-named columns. Edges targeting nothing
@@ -1714,6 +1721,9 @@ def _incremental_update_symbols_locked(
             for sid, modes in uses_with_modes
         )
     new_edges.extend(_language_edges(incremental_lang_extractions, all_chunks))
+    from app.rag.languages import http_links
+
+    new_edges.extend(http_links.incremental_edges(target_path, all_chunks, modified_symbol_ids, incremental_adapters))
     # Phantom-target guard for SQL extractor edges only — an edge to a
     # non-existent sql::column::t::c would become a bare graph node. Rust
     # call edges to unresolved callees are legitimate scaffolding and keep

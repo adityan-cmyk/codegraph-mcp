@@ -8,7 +8,7 @@ You have access to a read-only code dependency graph via the `oncall-graph` MCP 
 
 Always use: `./scripts/run-tests.sh` — runs pytest in a `--network none` container (no network path to any backend). Protection layers: (1) `tests/unit/conftest.py` forces in-memory backends, (2) `app/core/test_guard.py` makes real-backend reset() raise under pytest, (3) the script cuts the network entirely.
 
-## Available MCP Tools (31)
+## Available MCP Tools (32)
 
 Two **consolidated** tools cover the most-used families: `search` (`mode`: name | batch | fuzzy | semantic) and `blast_radius` (`symbol_id` or `symbol_ids`, `detailed`, `summary_only`). The per-mode tools below remain available under their original names as aliases with identical output.
 
@@ -36,6 +36,7 @@ Two **consolidated** tools cover the most-used families: `search` (`mode`: name 
 | `find_warnings_in_blast_radius` | Metal detector — TODO/FIXME comments, swallowed errors, stub fns, commented-out code, fail-open defaults within a symbol's blast radius |
 | `find_field_access` | Readers/writers of a struct field — "who reads LedgerEntry.external_ref_id" without grep |
 | `find_string_producers` | Symbols producing a string literal — catches two producers disagreeing (Rust "EXT-REF-" vs SQL 'REF-') |
+| `find_route_consumers` | HTTP clients <-> route handlers across languages — "who calls GET /api/users/{id}", a handler's frontend/service callers, or a client's handlers |
 | `diff_modules` | Symbol-set drift between counterpart modules (sync vs async generators, handler mirrors) |
 | `find_cycles` | Circular dependencies in the module graph |
 | `get_crate_graph` | Workspace crate dependency graph, dependents, cross-crate risk |
@@ -121,5 +122,5 @@ Shows how many symbols are boosted/penalized from accumulated feedback.
 
 - The MCP server is **stateless** — no session required. You can call `tools/list` and `tools/call` directly.
 - The graph indexes a Rust codebase by default. Python, Java, and TypeScript/React are opt-in via `CODEGRAPH_LANGUAGES` (see `docs/languages.md`). Symbol IDs use `::` paths in every language — `crates::catalog::client::CatalogClient` (rust), `acme.billing.service::BillingService::charge` (python), `com.acme.billing::InvoiceService::total` (java), `src/components/Button::Button` (typescript).; `get_blast_radius(usage_modes_filter=["jsx_render"])` lists what renders a React component.
-- All 31 tools are available at `http://<host-ip>:8002/mcp` via MCP JSON-RPC.
+- All 32 tools are available at `http://<host-ip>:8002/mcp` via MCP JSON-RPC.
 - The feedback API is at `http://<host-ip>:8000/api/feedback/`.

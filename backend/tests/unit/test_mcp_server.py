@@ -280,7 +280,7 @@ class McpServerHardeningTestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         tools = {t["name"]: t for t in r.json()["tools"]}
         self.assertEqual(set(tools), set(_TOOLS))
-        self.assertEqual(len(tools), 31)
+        self.assertEqual(len(tools), 32)
         for name, spec in _TOOLS.items():
             self.assertEqual(set(tools[name]["arguments"]), set(spec["schema"].get("properties", {})),
                              f"{name}: directory arguments drifted from the schema")
@@ -356,7 +356,7 @@ class McpToolSurfaceTestCase(unittest.TestCase):
 
         out = self._rpc("tools/list")["result"]
         self.assertEqual(out["schemaVersion"], TOOL_SCHEMA_VERSION)
-        self.assertEqual(TOOL_SCHEMA_VERSION, "1.5.0")
+        self.assertEqual(TOOL_SCHEMA_VERSION, "1.6.0")
         tools = {t["name"]: t for t in out["tools"]}
         self.assertEqual(set(tools), set(_TOOLS))
         for name, tool in tools.items():

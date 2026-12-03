@@ -273,6 +273,12 @@ def _maybe_prune() -> None:
         prune_email_log(retention_days=_EMAIL_LOG_RETENTION_DAYS)
     except Exception:
         logger.warning("Email log prune failed", exc_info=True)
+    try:
+        from app.rag.embedding_cache import prune_embedding_cache
+
+        prune_embedding_cache()  # EMBED_CACHE_TTL_DAYS (default 30) since last use
+    except Exception:
+        logger.warning("Embedding cache prune failed", exc_info=True)
 
 
 def _agent_loop():

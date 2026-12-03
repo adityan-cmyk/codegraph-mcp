@@ -565,6 +565,7 @@ class ContractDriftTestCase(unittest.TestCase):
             "search", "blast_radius",  # consolidated (1.4.0); the per-mode names stay as aliases
             "search_symbols", "search_symbols_enhanced", "search_symbols_batch",
             "find_field_access", "find_string_producers",
+            "find_route_consumers",  # 1.6.0
             "get_blast_radius",
             "get_blast_radius_detailed", "batch_blast_radius", "get_symbol_content",
             "get_symbols_in_file", "semantic_search", "analyze_pr_diff",

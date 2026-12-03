@@ -13,6 +13,8 @@ default setting is byte-for-byte what it was before multi-language support
 | `CODEGRAPH_SCIP_LANGUAGES` | *(empty)* | Languages whose edges get SCIP refinement. Empty: `rust` when `SCIP_REFINE_ENABLED=true`, otherwise none. `none` turns it off. Listing languages here turns refinement on for them without `SCIP_REFINE_ENABLED`. |
 | `SCIP_INDEX_DIR` | *(empty)* | Directory holding `index-<lang>.scip` (`index-rust.scip`, `index-python.scip`, `index-java.scip`, `index-typescript.scip`). |
 | `SCIP_INDEX_PATH` | *(empty)* | Legacy single Rust index. When set, it takes precedence over `SCIP_INDEX_DIR/index-rust.scip`. |
+| `CODEGRAPH_HTTP_LINKS` | `auto` | Cross-language HTTP links (see [HTTP links](#cross-language-http-links)). `true`/`false`, or `auto`: on whenever an enabled language has route extraction (all four do; a repo without both sides gets no edges). |
+| `CODEGRAPH_HTTP_BASE_PREFIXES` | *(empty)* | Comma list of path prefixes a proxy strips before the backend, e.g. `/api`: a client's `/api/users/{}` then also matches a handler's `/users/{}` (exact matches win). |
 
 `auto` walks the repo once (skipping `.git`, `node_modules`, `target`,
 virtualenvs, `dist`/`build`, and similar directories; the result is cached for
@@ -150,6 +152,58 @@ target. SCIP adds edges to the extractor's edges instead of replacing them,
 and an index too stale to match the current symbols is skipped. Descriptors
 like `` `pkg.mod`/Class#method(). `` and `` src/`Button.tsx`/Button. `` are
 parsed generically. Non-Rust SCIP ranges are treated as 0-based.
+
+## Cross-language HTTP links
+
+Blast radius normally stops at the process boundary. With
+`CODEGRAPH_HTTP_LINKS` on, indexing extracts route handlers (producers) and
+HTTP client call sites (consumers) from every enabled language and links them:
+
+```
+client_symbol -[CALLS, usage_modes ["http_route", "route:GET /api/users/{}"]]-> handler_symbol
+```
+
+They are ordinary `CALLS` edges, so `get_blast_radius`, `traverse_graph`, and
+`find_dependency_path` cross from a React component into the FastAPI handler
+(or from one service into another) with no extra flags. The Neo4j/in-memory
+graph stores CALLS without usage modes; the `http_route` mode and the
+`route:<METHOD> <path>` labels live on the snapshot edge, which is what
+`find_route_consumers` reads (route or handler -> clients, client -> handlers).
+Code: `app/rag/languages/http_links.py`; the indexing hook is
+`http_links.make_scanner` / `safe_link` in `index_rust_repository` and
+`http_links.incremental_edges` in `incremental_update_symbols`.
+
+### Coverage
+
+| Language | Producers (route handlers) | Consumers (clients) |
+|---|---|---|
+| python | FastAPI / Starlette / Flask decorators `@x.get("/p")`, `@x.route("/p", methods=[...])`, `@x.api_route`; `APIRouter(prefix=)` and `Blueprint(url_prefix=)`; `include_router(r, prefix=)` / `register_blueprint(bp, url_prefix=)` composed across files through imports (nested routers too); Starlette `Route("/p", endpoint)` | `requests` / `httpx` / sessions / clients (`.get/.post/...`, `.request("GET", url)`), names ending in `client`/`session`/`http`/`api` or assigned from `httpx.Client`, `AsyncClient`, `requests.Session`, `TestClient`, `aiohttp.ClientSession`; literal, f-string, `%`, `.format` and `base + "/p"` URLs |
+| java | Spring `@GetMapping`/`@PostMapping`/`@PutMapping`/`@PatchMapping`/`@DeleteMapping`/`@RequestMapping(method=)` under a class-level `@RequestMapping`; JAX-RS `@Path` + `@GET`/`@POST`/... | WebClient `.get().uri("/p")` (method from the chain or `.method(HttpMethod.X)`), RestTemplate `getForObject`/`postForEntity`/`exchange(.., HttpMethod.X, ..)`/...; `@FeignClient` interface mappings |
+| typescript | Express-style `app.get("/p", handler)` / `router.post(...)` on `express()` / `Router()` vars (named or inline handlers inside a function), `app.use("/prefix", router)` across files; Next.js `app/**/route.ts` exported `GET`/`POST`/..., `pages/api/**` default export | `fetch` / `$fetch` / `ofetch` / `useSWR` / `useFetch` (method from `{ method: "POST" }`), `axios.get/post/...`, `axios.create()` instances and axios-like names (`api`, `http`, `client`, `this.http`) |
+| rust | actix `#[get("/p")]` / `#[route("/p", method = "GET")]`; axum `.route("/p", get(h).post(h2))` with `.nest("/prefix", f())` / `.merge(f())` | reqwest `client.get(format!(..))`, `reqwest::get(..)` |
+
+Not covered (documented gaps): actix `web::scope` / `web::resource(..).route(..)`;
+Starlette `Mount`; Express handlers inlined at module level (no enclosing
+symbol to link); Express `router.route("/p").get(..)`; Spring `@FeignClient(path=)`
+and `RouterFunction` DSL; Django URLconf; GraphQL / gRPC; URLs built entirely at
+runtime (`fetch(url)`), or with a relative path and an `axios.create({baseURL})`.
+
+### Normalization and matching
+
+Both sides are normalized the same way: scheme/host, query string, fragment,
+and trailing slash are stripped; every path parameter (`{id}`, `{id:int}`,
+`:id`, `<int:id>`, `${expr}`, f-string `{expr}`, `[id]`, `[...slug]`, `%s`)
+becomes `{}`; a leading placeholder (a base-URL variable such as
+`${API_BASE}/x` or `f"{BASE_URL}/x"`) is dropped. A link needs the same
+normalized path (a concrete client segment such as `/users/42` also matches
+`/users/{}`), and the same method — an unknown method on either side (`fetch`
+with a non-literal `method`, Express `all`, Next.js `pages/api`) matches any.
+Then `CODEGRAPH_HTTP_BASE_PREFIXES` variants are tried. A client call matching
+more than 3 distinct handlers is dropped as ambiguous, never guessed.
+
+Incremental syncs relink the modified files' clients against routes from the
+whole tree; a route added in a sync picks up unmodified clients at the next
+full index.
 
 ## Known gaps
 

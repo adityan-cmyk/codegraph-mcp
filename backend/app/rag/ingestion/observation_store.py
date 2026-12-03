@@ -2,7 +2,8 @@
 
 Observations are extracted from source files during indexing and keyed by
 file (replace-on-sync keeps re-indexing idempotent) with a symbol_id attached
-for blast-radius queries.
+for blast-radius queries. ``detail`` (a source excerpt) is encrypted at rest
+(app/security/registry.py); file/line/kind/symbol stay plaintext for lookups.
 """
 
 import logging
@@ -15,6 +16,8 @@ from psycopg.rows import dict_row
 from app.core.config import settings
 from app.rag.ingestion.observations import Observation, extract_observations
 from app.schemas.codebase import CodeChunk
+from app.security.crypto import encrypt
+from app.security.registry import decrypt_rows
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +73,7 @@ def replace_file_observations(file_path: str, observations: list[Observation]) -
                 VALUES (%s, %s, %s, %s, %s)
                 """,
                 [
-                    (o.file_path, o.line, o.kind, o.detail, o.symbol_id)
+                    (o.file_path, o.line, o.kind, encrypt(o.detail, "code_observations.detail"), o.symbol_id)
                     for o in observations
                 ],
             )
@@ -93,7 +96,7 @@ def get_observations_for_symbols(symbol_ids: list[str], kinds: list[str] | None 
                 """,
                 (symbol_ids, kinds, kinds),
             )
-            return cur.fetchall()
+            return decrypt_rows("code_observations", cur.fetchall())
 
 
 def get_observation_stats() -> dict[str, int]:

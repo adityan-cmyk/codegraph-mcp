@@ -200,6 +200,14 @@ import psycopg
 from psycopg.rows import dict_row
 from app.core.config import settings
 
+# free-text columns are encrypted at rest (docs/encryption.md); plaintext
+# rows pass through. Older images without app.security read plaintext.
+try:
+    from app.security.registry import decrypt_row
+except ImportError:
+    def decrypt_row(_table, row):
+        return row
+
 out = {"issues": [], "feedback": []}
 try:
     with psycopg.connect(settings.postgres_dsn, row_factory=dict_row) as conn:
@@ -215,7 +223,7 @@ try:
                        WHERE (autofix_state IS NULL) AND created_at > NOW() - interval '30 days'
                        ORDER BY created_at DESC"""
                 )
-                out["issues"] = [{"id": f"issue-{r['id']}", "type": r["issue_type"], "summary": (r["summary"] or "")[:400], "when": str(r["created_at"])} for r in cur.fetchall()]
+                out["issues"] = [{"id": f"issue-{r['id']}", "type": r["issue_type"], "summary": (r["summary"] or "")[:400], "when": str(r["created_at"])} for r in (decrypt_row("feedback_issues", row) for row in cur.fetchall())]
             except Exception:
                 pass
             cur.execute(
@@ -228,6 +236,7 @@ try:
                    ORDER BY created_at DESC LIMIT 40"""
             )
             for r in cur.fetchall():
+                r = decrypt_row("ai_feedback", r)
                 text = (r.get("improvement_suggestions") or "").strip()
                 expected = (r.get("results_expected") or "").strip()
                 if not text and not expected:

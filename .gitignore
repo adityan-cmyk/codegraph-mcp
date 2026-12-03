@@ -38,3 +38,9 @@ manifest.*
 findings*.json
 sandbox/
 FIXSTATE.json
+
+# TLS material and key files never get committed (docs/encryption.md)
+deploy/certs/*
+!deploy/certs/.gitkeep
+secrets/
+*.age-identity

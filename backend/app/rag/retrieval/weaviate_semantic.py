@@ -53,8 +53,35 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     return vecs.tolist()
 
 
+def embed_texts_cached(texts: list[str]) -> list[list[float]]:
+    """embed_texts through the persistent embedding cache (keyed on the exact
+    model input text + model name + revision); falls back to plain embedding
+    when the cache is disabled."""
+    from app.rag.embedding_cache import get_embedding_cache
+
+    cache = get_embedding_cache()
+    if cache is None:
+        return embed_texts(texts)
+    return cache.embed(
+        texts, embed_texts,
+        model=_EMBED_MODEL_NAME, revision=_EMBED_MODEL_REVISION, dims=_EMBED_DIMENSIONS,
+    )
+
+
+_QUERY_LRU = None
+
+
 def embed_text(text: str) -> list[float]:
-    return embed_texts([text])[0]
+    """Query-time embedding: small in-process LRU, no DB round trip."""
+    global _QUERY_LRU
+    from app.rag.embedding_cache import QueryEmbeddingLRU, cache_key
+
+    if _QUERY_LRU is None:
+        from app.core.config import settings
+
+        _QUERY_LRU = QueryEmbeddingLRU(int(getattr(settings, "embed_query_lru_size", 512)))
+    key = cache_key(_EMBED_MODEL_NAME, _EMBED_MODEL_REVISION, text)
+    return _QUERY_LRU.get_or_compute(key, lambda: embed_texts([text])[0])
 
 
 def _code_chunk_schema():
@@ -95,6 +122,8 @@ class WeaviateSemanticIndex:
         self._rolled_back_from: str | None = None
         self._progress_total = 0
         self._progress_done = 0
+        self._progress_cache_hits = 0
+        self._progress_cache_misses = 0
 
     def _load_persisted_active_collection(self) -> str | None:
         try:
@@ -164,10 +193,17 @@ class WeaviateSemanticIndex:
 
     def _get_client(self):
         if self._client is None:
-            from weaviate.classes.init import AdditionalConfig, Timeout
+            from weaviate.classes.init import AdditionalConfig, Auth, Timeout
+
+            from app.core.config import settings as _settings
+
+            # API-key auth (compose: AUTHENTICATION_APIKEY_*, anonymous
+            # access disabled). Unset = anonymous, for local dev only.
+            api_key = _settings.weaviate_api_key
             self._client = weaviate.connect_to_local(
                 host=self._host,
                 port=self._port,
+                auth_credentials=Auth.api_key(api_key) if api_key else None,
                 additional_config=AdditionalConfig(
                     timeout=Timeout(init=60, query=180, insert=600),
                 ),
@@ -362,10 +398,20 @@ class WeaviateSemanticIndex:
 
         self._progress_total = len(chunks)
         self._progress_done = 0
+        self._progress_cache_hits = 0
+        self._progress_cache_misses = 0
+        from app.rag.embedding_cache import get_embedding_cache
+
+        cache = get_embedding_cache()
         for i in range(0, len(chunks), embed_batch_size):
             batch_chunks = chunks[i:i + embed_batch_size]
+            # The cache key is the exact enriched model input, not raw content.
             enriched = [_enrich_text(c.symbol_id, c.content) for c in batch_chunks]
-            embeddings = embed_texts(enriched)
+            before = (cache.hits, cache.misses) if cache is not None else (0, 0)
+            embeddings = embed_texts_cached(enriched)
+            if cache is not None:
+                self._progress_cache_hits += max(0, cache.hits - before[0])
+                self._progress_cache_misses += max(0, cache.misses - before[1])
 
             with collection.batch.fixed_size(batch_size=batch_size) as batch:
                 for chunk, vec in zip(batch_chunks, embeddings, strict=False):
@@ -414,10 +460,16 @@ class WeaviateSemanticIndex:
         done = getattr(self, "_progress_done", 0)
         if not total or done >= total:
             return None
+        hits = getattr(self, "_progress_cache_hits", 0)
+        misses = getattr(self, "_progress_cache_misses", 0)
+        looked_up = hits + misses
         return {
             "chunks_done": done,
             "chunks_total": total,
             "percent": round(100.0 * done / total, 1),
+            "embedding_cache_hits": hits,
+            "embedding_cache_misses": misses,
+            "embedding_cache_hit_rate": round(hits / looked_up, 4) if looked_up else None,
         }
 
     # ---- reads (always hit active collection) ----

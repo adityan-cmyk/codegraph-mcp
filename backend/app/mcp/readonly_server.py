@@ -48,6 +48,7 @@ from app.mcp.tools.quality import (
     find_warnings_in_blast_radius,
     get_tests_for_symbol,
 )
+from app.mcp.tools.routes import find_route_consumers
 from app.mcp.tools.search import (
     search,
     search_symbols,
@@ -80,7 +81,9 @@ _CAPABILITIES = {"tools": {"listChanged": True}, "prompts": {"listChanged": Fals
 #        traverse_graph advertises exclude_shared_state_types
 # 1.5.0: analyze_pr_diff.overlay (in-memory post-PR overlay; response gains
 #        an `overlay` section, existing fields unchanged)
-TOOL_SCHEMA_VERSION = "1.5.0"
+# 1.6.0: find_route_consumers (cross-language HTTP client -> route handler
+#        links; CALLS edges with usage mode http_route)
+TOOL_SCHEMA_VERSION = "1.6.0"
 
 _PR_REVIEW_PROMPT = """You are reviewing a pull request against the indexed codebase (Rust by default; Python, Java, and TypeScript/React when enabled via CODEGRAPH_LANGUAGES) using the oncall-graph MCP tools. Work through this sequence and report findings with file:line references:
 
@@ -348,6 +351,37 @@ _TOOLS: dict[str, Any] = {
                 },
             },
             "required": ["pattern"],
+        },
+    },
+    "find_route_consumers": {
+        "handler": find_route_consumers,
+        "description": inspect.getdoc(find_route_consumers) or "",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "route": {
+                    "type": "string",
+                    "description": "Route, optionally with method: 'GET /api/users/{id}', '/api/users/42'",
+                    "default": "",
+                },
+                "symbol_id": {
+                    "type": "string",
+                    "description": "A route handler (-> its clients) or an HTTP-client symbol (-> its handlers)",
+                    "default": "",
+                },
+                "method": {
+                    "type": "string",
+                    "description": "HTTP method filter (GET, POST, ...); '' matches any",
+                    "default": "",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max links returned (default 50, max 200)",
+                    "default": 50,
+                    "minimum": 1,
+                    "maximum": 200,
+                },
+            },
         },
     },
     "batch_blast_radius": {
@@ -890,6 +924,20 @@ _DIRECTORY = {
             },
         },
         {
+            "name": "find_route_consumers",
+            "endpoint": "/mcp",
+            "method": "POST (MCP tools/call)",
+            "description": "HTTP clients <-> server route handlers across languages — 'who calls GET /api/users/{id}', or a handler's clients / a client's handlers.",
+            "response_shape": {
+                "role": "string — route|handler|client|both|none",
+                "matches": "int",
+                "clients": "string[]",
+                "handlers": "string[]",
+                "routes": "string[] — 'METHOD /normalized/{}/path'",
+                "links": "array[object] — client_symbol_id, handler_symbol_id, method, route, client_file_path, handler_file_path, handler_line",
+            },
+        },
+        {
             "name": "get_blast_radius",
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
@@ -1276,6 +1324,9 @@ def _track_tool_usage(tool_name: str, arguments: dict, user: dict | None = None)
     try:
         from datetime import date
 
+        # labels carry user names and query text — encrypted at rest in Redis
+        from app.security.redis_fields import hincr_label
+
         r = _redis()
         if r is None:
             return
@@ -1285,8 +1336,7 @@ def _track_tool_usage(tool_name: str, arguments: dict, user: dict | None = None)
         r.expire(total_key, 7 * 86400)
         if user:
             user_key = f"mcp:queries:user:{today}"
-            r.hincrby(user_key, f"{user.get('user_name', user.get('id', '?'))}: {tool_name}", 1)
-            r.expire(user_key, 7 * 86400)
+            hincr_label(r, user_key, f"{user.get('user_name', user.get('id', '?'))}: {tool_name}")
 
         # first non-empty string among the identifying args (analyze_pr_diff's
         # arg is diff_text); non-str values from a sloppy client are skipped
@@ -1298,8 +1348,7 @@ def _track_tool_usage(tool_name: str, arguments: dict, user: dict | None = None)
                 break
         if query:
             text_key = f"mcp:queries:text:{today}"
-            r.hincrby(text_key, f"{tool_name}: {str(query)[:110]}", 1)
-            r.expire(text_key, 7 * 86400)
+            hincr_label(r, text_key, f"{tool_name}: {str(query)[:110]}")
     except Exception:
         logger.debug("Tool usage tracking failed", exc_info=True)
 

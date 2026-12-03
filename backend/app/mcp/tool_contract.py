@@ -30,6 +30,7 @@ TOOL_TITLES: dict[str, str] = {
     "search_symbols_batch": "Batch Symbol Search",
     "find_field_access": "Find Field Readers and Writers",
     "find_string_producers": "Find String Literal Producers",
+    "find_route_consumers": "Find HTTP Route Consumers",
     "batch_blast_radius": "Batch Blast Radius",
     "get_symbol_content": "Get Symbol Source",
     "semantic_search": "Semantic Code Search",

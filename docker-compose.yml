@@ -12,9 +12,17 @@ x-backend-environment: &backend-environment
   CLIENT_TOKENS_BACKEND: postgres
   SEMANTIC_INDEX_BACKEND: weaviate
   GRAPH_INDEX_BACKEND: neo4j
+  # Append ?sslmode=require (or verify-full + sslrootcert) when Postgres
+  # runs on another host — see docs/encryption.md "In transit".
   POSTGRES_DSN: postgresql://${POSTGRES_USER:-oncall}:${POSTGRES_PASSWORD}@postgres:5432/oncall
-  REDIS_URL: redis://redis:6379/0
+  # REDIS_PASSWORD must be URL-safe (openssl rand -hex 32)
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
   WEAVIATE_URL: http://weaviate:8080
+  WEAVIATE_API_KEY: ${WEAVIATE_API_KEY}
+  # Encryption at rest (docs/encryption.md): ENCRYPTION_KEYS /
+  # BLIND_INDEX_KEYS (+ *_ACTIVE_KEY) come from .env via env_file, or set
+  # ENCRYPTION_KEYS_FILE / BLIND_INDEX_KEYS_FILE to a mounted secret file.
+  # Unset with ENVIRONMENT != local -> backend and indexer refuse to start.
   NEO4J_URI: bolt://neo4j:7687
   NEO4J_USERNAME: neo4j
   NEO4J_PASSWORD: ${NEO4J_PASSWORD}
@@ -46,6 +54,10 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-oncall}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: oncall
+      # SCRAM for every TCP connection (pg16 default, pinned explicitly).
+      # Applies at initdb only — an existing volume keeps its pg_hba.conf.
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     deploy:
@@ -63,6 +75,10 @@ services:
     image: redis:7
     container_name: oncall-redis
     restart: unless-stopped
+    # requirepass from the environment (not baked into argv in the file)
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
     ports:
       - "127.0.0.1:6380:6379"
     volumes:
@@ -73,7 +89,7 @@ services:
           cpus: "1.0"
           memory: 256M
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -134,7 +150,14 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       QUERY_DEFAULTS_LIMIT: 25
-      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      # API-key auth; anonymous access off. The backend/indexer send
+      # WEAVIATE_API_KEY. /v1/.well-known/ready stays unauthenticated.
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "false"
+      AUTHENTICATION_APIKEY_ENABLED: "true"
+      AUTHENTICATION_APIKEY_ALLOWED_KEYS: ${WEAVIATE_API_KEY:?set WEAVIATE_API_KEY in .env}
+      AUTHENTICATION_APIKEY_USERS: codegraph
+      AUTHORIZATION_ADMINLIST_ENABLED: "true"
+      AUTHORIZATION_ADMINLIST_USERS: codegraph
       PERSISTENCE_DATA_PATH: /var/lib/weaviate
       DEFAULT_VECTORIZER_MODULE: none
       CLUSTER_GOSSIP_BIND_PORT: "7100"
@@ -164,9 +187,11 @@ services:
       dockerfile: backend/Dockerfile
     container_name: oncall-backend
     restart: unless-stopped
+    # With the `tls` profile, set BACKEND_BIND=127.0.0.1 so only Caddy
+    # (HTTPS) is reachable from the network.
     ports:
-      - "8000:8000"
-      - "8002:8002"
+      - "${BACKEND_BIND:-0.0.0.0}:8000:8000"
+      - "${BACKEND_BIND:-0.0.0.0}:8002:8002"
     depends_on:
       postgres:
         condition: service_healthy
@@ -254,6 +279,36 @@ services:
         limits:
           cpus: "4.0"
           memory: 3G
+
+  # Optional TLS termination (profile "tls"): HTTPS on 8443 (API), 8444
+  # (MCP) and 3443 (Grafana). Certificate: Caddy's internal CA by default
+  # (CADDY_TLS=internal; trust deploy/caddy-data/.../root.crt on clients), or
+  # a provided cert: CADDY_TLS="/certs/cert.pem /certs/key.pem" with the
+  # files in ./deploy/certs. See docs/encryption.md "In transit".
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2.8.4
+    container_name: oncall-caddy
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+      - "8444:8444"
+      - "3443:3443"
+    environment:
+      CADDY_TLS: ${CADDY_TLS:-internal}
+      CADDY_HOSTNAME: ${CADDY_HOSTNAME:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/certs:/certs:ro
+      - caddy_data:/data
+    depends_on:
+      backend:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
 
   ollama:
     profiles: ["ollama"]
@@ -366,7 +421,7 @@ services:
     container_name: oncall-grafana
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${GRAFANA_BIND:-0.0.0.0}:3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD}"
@@ -394,6 +449,7 @@ services:
 
 
 volumes:
+  caddy_data:
   reranker_models:
   postgres_data:
   redis_data:

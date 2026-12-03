@@ -7,7 +7,9 @@ working (agents, scripts); these keys layer on top.
 
 Storage: only the SHA-256 hash of the key is persisted. The plaintext key is
 returned exactly once, at creation. user_name and user_email are stored as
-attribution (who to ping, who to revoke).
+attribution (who to ping, who to revoke) — encrypted at rest in Postgres,
+with user_email_bidx (blind index of the lowercased email) for lookups
+(docs/encryption.md).
 
 Backends mirror the rest of the store family: in-memory for tests/local,
 Postgres for real deploys (CLIENT_TOKENS_BACKEND).
@@ -28,6 +30,26 @@ _KEY_PREFIX = "cgu_"
 
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def user_email_bidx(user_email: str) -> str | None:
+    """Blind-index token for exact email lookups (lowercased, stripped)."""
+    from app.security.crypto import blind_index
+    from app.security.registry import USER_EMAIL_BIDX_CONTEXT, normalize_email
+
+    return blind_index(normalize_email(user_email), USER_EMAIL_BIDX_CONTEXT)
+
+
+def encrypt_value(table: str, column: str, value):
+    from app.security.registry import encrypt_value as _encrypt_value
+
+    return _encrypt_value(table, column, value)
+
+
+def decrypt_row(table: str, row) -> dict:
+    from app.security.registry import decrypt_row as _decrypt_row
+
+    return _decrypt_row(table, row)
 
 
 def _now_iso() -> str:
@@ -124,7 +146,12 @@ class PostgresClientTokenRepository:
                     )
                     """
                 )
-                cur.execute("CREATE INDEX IF NOT EXISTS client_tokens_email_idx ON client_tokens (user_email)")
+                # user_email is encrypted; the lookup index is its blind index
+                cur.execute("ALTER TABLE client_tokens ADD COLUMN IF NOT EXISTS user_email_bidx TEXT")
+                cur.execute("DROP INDEX IF EXISTS client_tokens_email_idx")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS client_tokens_email_bidx_idx ON client_tokens (user_email_bidx)"
+                )
         self._schema_ready = True
 
     def create(self, user_name: str, user_email: str) -> dict:
@@ -134,11 +161,17 @@ class PostgresClientTokenRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO client_tokens (user_name, user_email, token_hash, token_prefix)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO client_tokens (user_name, user_email, user_email_bidx, token_hash, token_prefix)
+                    VALUES (%s, %s, %s, %s, %s)
                     RETURNING id, created_at
                     """,
-                    (user_name, user_email, _digest(token), token[:12]),
+                    (
+                        encrypt_value("client_tokens", "user_name", user_name),
+                        encrypt_value("client_tokens", "user_email", user_email),
+                        user_email_bidx(user_email),
+                        _digest(token),
+                        token[:12],
+                    ),
                 )
                 row = cur.fetchone()
         return {
@@ -165,7 +198,7 @@ class PostgresClientTokenRepository:
                 rows = cur.fetchall()
         out: list[dict] = []
         for row in rows:
-            item = dict(row)
+            item = decrypt_row("client_tokens", row)
             for field in ("created_at", "last_used_at"):
                 if item.get(field) is not None and hasattr(item[field], "isoformat"):
                     item[field] = item[field].isoformat()
@@ -198,6 +231,7 @@ class PostgresClientTokenRepository:
                     if not row or not row["active"] or not hmac.compare_digest(row["token_hash"], digest):
                         return None
                     cur.execute("UPDATE client_tokens SET last_used_at = NOW() WHERE id = %s", (row["id"],))
+                row = decrypt_row("client_tokens", row)
                 return {"id": row["id"], "user_name": row["user_name"], "user_email": row["user_email"]}
         except Exception:
             # Fail closed: a token store outage must not authenticate anyone.

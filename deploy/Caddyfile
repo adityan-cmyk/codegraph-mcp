@@ -1,0 +1,46 @@
+# TLS termination for the `tls` compose profile (docs/encryption.md "In transit").
+#
+#   CADDY_TLS=internal                              (default) Caddy's own CA —
+#       clients must trust the root cert:
+#       docker cp oncall-caddy:/data/caddy/pki/authorities/local/root.crt .
+#   CADDY_TLS="/certs/cert.pem /certs/key.pem"      a provided certificate
+#       (files in ./deploy/certs, mounted read-only at /certs)
+#   CADDY_HOSTNAME=codegraph.example.ts.net         name the cert is issued for
+#
+# Backends stay plain HTTP on the compose network; publish them on loopback
+# only (BACKEND_BIND=127.0.0.1, GRAFANA_BIND=127.0.0.1) so HTTPS is the only
+# way in from the network. Add the Caddy container's address to
+# TRUSTED_PROXY_CIDRS so per-client rate limits see the real client IP.
+
+{
+	admin off
+	auto_https disable_redirects
+}
+
+(tls_common) {
+	tls {$CADDY_TLS}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
+
+# REST API + admin
+{$CADDY_HOSTNAME}:8443 {
+	import tls_common
+	reverse_proxy backend:8000
+}
+
+# Read-only MCP (streamable HTTP / SSE — no response buffering)
+{$CADDY_HOSTNAME}:8444 {
+	import tls_common
+	reverse_proxy backend:8002 {
+		flush_interval -1
+	}
+}
+
+# Grafana (observability profile)
+{$CADDY_HOSTNAME}:3443 {
+	import tls_common
+	reverse_proxy grafana:3000
+}

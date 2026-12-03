@@ -37,6 +37,11 @@ async def lifespan(app: FastAPI):
                 f"Refusing to start: {', '.join(missing)} unset while ENVIRONMENT={settings.environment}. "
                 "Set the tokens or ENVIRONMENT=local."
             )
+    # Encryption at rest: raises (refuses to start) outside ENVIRONMENT=local
+    # when ENCRYPTION_KEYS / BLIND_INDEX_KEYS are unset or malformed.
+    from app.security.crypto import check_boot
+
+    check_boot()
     if settings.codebase_root_path:
         import subprocess
         try:

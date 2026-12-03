@@ -2,6 +2,12 @@
 
 Stores per-query, per-symbol feedback from agents and computes
 boost/penalty weights that are applied during semantic search reranking.
+
+Encryption at rest (docs/encryption.md): query_text and reason are stored
+encrypted (app.security.registry). Every query lookup — vote dedupe,
+query_expansion, query_patterns — goes through ``query_bidx``, the blind
+index (HMAC) of the NORMALIZED query (lowercased, whitespace-collapsed,
+200-char cap), never through SQL text matching on query_text.
 """
 
 import logging
@@ -12,6 +18,8 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.core.config import settings
+from app.security.crypto import blind_index, blind_index_candidates, decrypt, encrypt
+from app.security.registry import QUERY_BIDX_CONTEXT, decrypt_rows
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +57,12 @@ def _ensure_schema():
                 cur.execute(
                     "CREATE INDEX IF NOT EXISTS sf_symbol_idx ON search_feedback(symbol_id)"
                 )
+                # Lookups use the blind index; an index on the ciphertext
+                # column is useless (random per value).
+                cur.execute("ALTER TABLE search_feedback ADD COLUMN IF NOT EXISTS query_bidx TEXT")
+                cur.execute("DROP INDEX IF EXISTS sf_query_idx")
                 cur.execute(
-                    "CREATE INDEX IF NOT EXISTS sf_query_idx ON search_feedback(query_text)"
+                    "CREATE INDEX IF NOT EXISTS sf_query_bidx_idx ON search_feedback(query_bidx)"
                 )
                 cur.execute(
                     """
@@ -66,14 +78,36 @@ def _ensure_schema():
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS query_expansion (
+                        id              BIGSERIAL PRIMARY KEY,
+                        query_bidx      TEXT,
                         query_text      TEXT NOT NULL,
                         expansion_term  TEXT NOT NULL,
                         weight          DOUBLE PRECISION DEFAULT 1.0,
                         positive_count  INT DEFAULT 0,
-                        last_seen       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                        PRIMARY KEY (query_text, expansion_term)
+                        last_seen       TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
+                )
+                # Pre-encryption schema keyed the table by (query_text,
+                # expansion_term) — with query_text encrypted the key moves to
+                # the blind index, and rotation needs a single-column id.
+                cur.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_name = 'query_expansion' AND column_name = 'id'
+                        ) THEN
+                            ALTER TABLE query_expansion DROP CONSTRAINT IF EXISTS query_expansion_pkey;
+                            ALTER TABLE query_expansion ADD COLUMN id BIGSERIAL PRIMARY KEY;
+                        END IF;
+                    END $$;
+                    """
+                )
+                cur.execute("ALTER TABLE query_expansion ADD COLUMN IF NOT EXISTS query_bidx TEXT")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS qe_bidx_term_uidx ON query_expansion(query_bidx, expansion_term)"
                 )
                 cur.execute(
                     """
@@ -86,9 +120,7 @@ def _ensure_schema():
                     )
                     """
                 )
-                cur.execute(
-                    "CREATE INDEX IF NOT EXISTS qp_query_idx ON query_patterns(query_text)"
-                )
+                cur.execute("DROP INDEX IF EXISTS qp_query_idx")
                 # Caller identity on externally submitted votes — the key for
                 # per-identity dedupe and daily caps (NULL = internal signal).
                 cur.execute(
@@ -100,36 +132,24 @@ def _ensure_schema():
                 cur.execute(
                     "CREATE INDEX IF NOT EXISTS sf_created_idx ON search_feedback(created_at)"
                 )
-                # query_patterns used to get one row per boosted hit per
-                # search — unbounded growth. One row per (query, symbol) with
-                # a hit counter instead; collapse legacy duplicates once,
-                # preserving their count, before the unique index goes on.
+                # One row per (query, symbol) with a hit counter — keyed by
+                # the query blind index (query_text is encrypted). The old
+                # plaintext (query_text, symbol_id) unique index is dropped;
+                # pre-encryption rows have NULL query_bidx until
+                # `python -m app.security.rotate` fills it.
                 cur.execute(
                     "ALTER TABLE query_patterns ADD COLUMN IF NOT EXISTS hit_count INT NOT NULL DEFAULT 1"
                 )
                 cur.execute(
                     "ALTER TABLE query_patterns ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()"
                 )
+                cur.execute("ALTER TABLE query_patterns ADD COLUMN IF NOT EXISTS query_bidx TEXT")
+                cur.execute("DROP INDEX IF EXISTS qp_query_symbol_uidx")
                 cur.execute(
-                    """
-                    UPDATE query_patterns q SET hit_count = d.n, last_seen = d.last_seen
-                    FROM (
-                        SELECT MIN(id) AS id, SUM(hit_count) AS n, MAX(created_at) AS last_seen
-                        FROM query_patterns
-                        GROUP BY query_text, symbol_id
-                        HAVING COUNT(*) > 1
-                    ) d
-                    WHERE q.id = d.id
-                    """
+                    "CREATE UNIQUE INDEX IF NOT EXISTS qp_bidx_symbol_uidx ON query_patterns(query_bidx, symbol_id)"
                 )
                 cur.execute(
-                    """
-                    DELETE FROM query_patterns a USING query_patterns b
-                    WHERE a.id > b.id AND a.query_text = b.query_text AND a.symbol_id = b.symbol_id
-                    """
-                )
-                cur.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS qp_query_symbol_uidx ON query_patterns(query_text, symbol_id)"
+                    "CREATE INDEX IF NOT EXISTS qp_last_seen_idx ON query_patterns(last_seen)"
                 )
             conn.commit()
         _schema_ready = True
@@ -165,6 +185,17 @@ def is_pseudo_symbol(symbol_id: str) -> bool:
 def normalize_query(query_text: str) -> str:
     """Lowercased, whitespace-collapsed, length-capped query text."""
     return " ".join((query_text or "").lower().split())[:QUERY_TEXT_MAX]
+
+
+def query_bidx(query_text: str) -> str | None:
+    """Blind-index token of the normalized query (active blind key)."""
+    return blind_index(normalize_query(query_text), QUERY_BIDX_CONTEXT)
+
+
+def query_bidx_candidates(query_text: str) -> list[str]:
+    """Tokens under every configured blind key — matches rows not yet
+    re-indexed by key rotation."""
+    return blind_index_candidates(normalize_query(query_text), QUERY_BIDX_CONTEXT)
 
 
 def query_level_symbol_id(query_text: str) -> str:
@@ -236,14 +267,16 @@ def record_feedback(
                 # Serialize this identity's votes so check-then-insert is
                 # atomic — two concurrent duplicates can't both pass.
                 cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (identity,))
+                # Same normalized query = same blind token (query_text itself
+                # is encrypted and cannot be compared in SQL).
                 cur.execute(
                     """
                     SELECT COUNT(*) AS n FROM search_feedback
                     WHERE identity = %s AND symbol_id = %s
-                      AND lower(btrim(regexp_replace(query_text, '\\s+', ' ', 'g'))) = %s
+                      AND query_bidx = ANY(%s)
                       AND created_at > NOW() - make_interval(hours => %s)
                     """,
-                    (identity, symbol_id, normalize_query(query_text), VOTE_DEDUPE_HOURS),
+                    (identity, symbol_id, query_bidx_candidates(query_text), VOTE_DEDUPE_HOURS),
                 )
                 if cur.fetchone()["n"] > 0:
                     logger.info("Duplicate vote dropped: identity=%s symbol=%s", identity, symbol_id)
@@ -262,10 +295,18 @@ def record_feedback(
                     return "rate_limited"
             cur.execute(
                 """
-                INSERT INTO search_feedback (query_text, symbol_id, original_score, feedback, reason, identity)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO search_feedback (query_text, query_bidx, symbol_id, original_score, feedback, reason, identity)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                (query_text, symbol_id, original_score, fb, reason, identity),
+                (
+                    encrypt(query_text, "search_feedback.query_text"),
+                    query_bidx(query_text),
+                    symbol_id,
+                    original_score,
+                    fb,
+                    encrypt(reason, "search_feedback.reason"),
+                    identity,
+                ),
             )
             cur.execute(
                 """
@@ -303,14 +344,19 @@ def record_feedback(
                 short_name = symbol_id.split("::")[-1]
                 cur.execute(
                     """
-                    INSERT INTO query_expansion (query_text, expansion_term, weight, positive_count, last_seen)
-                    VALUES (%s, %s, 1.0, 1, %s)
-                    ON CONFLICT (query_text, expansion_term) DO UPDATE SET
+                    INSERT INTO query_expansion (query_bidx, query_text, expansion_term, weight, positive_count, last_seen)
+                    VALUES (%s, %s, %s, 1.0, 1, %s)
+                    ON CONFLICT (query_bidx, expansion_term) DO UPDATE SET
                         positive_count = query_expansion.positive_count + 1,
                         weight = LEAST(query_expansion.weight + 0.1, 3.0),
                         last_seen = EXCLUDED.last_seen
                     """,
-                    (query_text, short_name, datetime.now(UTC)),
+                    (
+                        query_bidx(query_text),
+                        encrypt((query_text or "")[:QUERY_TEXT_MAX], "query_expansion.query_text"),
+                        short_name,
+                        datetime.now(UTC),
+                    ),
                 )
         conn.commit()
     logger.info("Feedback recorded: query=%r symbol=%s feedback=%+d", query_text[:60], symbol_id, fb)
@@ -351,7 +397,8 @@ def get_boost_weights() -> dict[str, float]:
 
 
 def get_query_expansions(query_text: str) -> list[tuple[str, float]]:
-    """Return [(expansion_term, weight), ...] for a given query."""
+    """Return [(expansion_term, weight), ...] for a given query (matched on
+    the normalized-query blind index)."""
     _ensure_schema()
     with _connect() as conn:
         with conn.cursor() as cur:
@@ -359,11 +406,11 @@ def get_query_expansions(query_text: str) -> list[tuple[str, float]]:
                 """
                 SELECT expansion_term, weight
                 FROM query_expansion
-                WHERE query_text = %s AND weight > 1.0
+                WHERE query_bidx = ANY(%s) AND weight > 1.0
                 ORDER BY weight DESC
                 LIMIT 5
                 """,
-                (query_text,),
+                (query_bidx_candidates(query_text),),
             )
             return [(row["expansion_term"], float(row["weight"])) for row in cur.fetchall()]
 
@@ -424,20 +471,26 @@ def record_query_pattern(query_text: str, helpful_symbols: list[str]) -> None:
     if not helpful_symbols:
         return
     query_text = (query_text or "")[:QUERY_TEXT_MAX]
+    bidx = query_bidx(query_text)
     with _connect() as conn:
         with conn.cursor() as cur:
             for sid in dict.fromkeys(helpful_symbols):
                 cur.execute(
                     """
-                    INSERT INTO query_patterns (query_text, symbol_id, was_helpful, hit_count, last_seen)
-                    VALUES (%s, %s, TRUE, 1, NOW())
-                    ON CONFLICT (query_text, symbol_id) DO UPDATE SET
+                    INSERT INTO query_patterns (query_bidx, query_text, symbol_id, was_helpful, hit_count, last_seen)
+                    VALUES (%s, %s, %s, TRUE, 1, NOW())
+                    ON CONFLICT (query_bidx, symbol_id) DO UPDATE SET
                         hit_count = query_patterns.hit_count + 1,
                         last_seen = EXCLUDED.last_seen
                     """,
-                    (query_text, sid),
+                    (bidx, encrypt(query_text, "query_patterns.query_text"), sid),
                 )
         conn.commit()
+
+
+# Fuzzy (substring) matching runs in Python over the most recently seen
+# patterns only — query_text is encrypted, so SQL LIKE is impossible.
+SIMILAR_QUERY_CANDIDATES = 500
 
 
 def get_similar_query_boosts(query_text: str, limit: int = 5) -> dict[str, float]:
@@ -445,25 +498,55 @@ def get_similar_query_boosts(query_text: str, limit: int = 5) -> dict[str, float
 
     Returns {symbol_id: boost_weight} for symbols that past agents
     found helpful for queries similar to the given one.
+
+    Similar = same normalized query (blind index, all rows) OR the stored
+    query contains the first 40 chars of this one (substring, checked in
+    Python over the SIMILAR_QUERY_CANDIDATES most recently seen patterns).
+    Before encryption the substring match ran as SQL LIKE over every row.
     """
     _ensure_schema()
-    query_lower = query_text.lower()
+    needle = normalize_query(query_text)[:40]
+    candidates = query_bidx_candidates(query_text)
+    freq: dict[str, int] = {}
     with _connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT symbol_id, SUM(hit_count) AS freq
+                SELECT id, symbol_id, hit_count
+                FROM query_patterns
+                WHERE was_helpful = TRUE AND query_bidx = ANY(%s)
+                """,
+                (candidates,),
+            )
+            exact = cur.fetchall()
+            cur.execute(
+                """
+                SELECT id, symbol_id, hit_count, query_text
                 FROM query_patterns
                 WHERE was_helpful = TRUE
-                  AND (LOWER(query_text) = %s OR LOWER(query_text) LIKE %s)
-                GROUP BY symbol_id
-                ORDER BY freq DESC
+                ORDER BY last_seen DESC
                 LIMIT %s
                 """,
-                (query_lower, f"%{query_lower[:40]}%", limit),
+                (SIMILAR_QUERY_CANDIDATES,),
             )
-            rows = cur.fetchall()
-    return {row["symbol_id"]: min(0.1 * row["freq"], 0.3) for row in rows}
+            recent = cur.fetchall()
+    seen: set = set()
+    for row in exact:
+        seen.add(row["id"])
+        freq[row["symbol_id"]] = freq.get(row["symbol_id"], 0) + int(row["hit_count"] or 0)
+    if needle:
+        for row in recent:
+            if row["id"] in seen:
+                continue
+            try:
+                stored = decrypt(row["query_text"], "query_patterns.query_text")
+            except Exception:
+                logger.debug("query pattern failed to decrypt", exc_info=True)
+                continue
+            if needle in normalize_query(stored):
+                freq[row["symbol_id"]] = freq.get(row["symbol_id"], 0) + int(row["hit_count"] or 0)
+    top = sorted(freq.items(), key=lambda kv: -kv[1])[:limit]
+    return {sid: min(0.1 * n, 0.3) for sid, n in top}
 
 
 def get_search_feedback_window(hours: int = 24, limit: int = 10) -> dict[str, object]:
@@ -497,7 +580,7 @@ def get_search_feedback_window(hours: int = 24, limit: int = 10) -> dict[str, ob
                 "total": counts["n"],
                 "positive": counts["positive"],
                 "negative": counts["negative"],
-                "recent": cur.fetchall(),
+                "recent": decrypt_rows("search_feedback", cur.fetchall()),
             }
 
 

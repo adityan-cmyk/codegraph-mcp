@@ -13,6 +13,12 @@
 #
 # Manual rollback (any time): BACKEND_IMAGE=on-call-assistance-backend:last-good \
 #                                 docker compose up -d --no-build backend
+#
+# Indexer split (docs/operations.md "Indexer process"): when the `indexer`
+# compose profile is enabled (COMPOSE_PROFILES contains "indexer" in .env, or
+# an oncall-indexer container exists) the indexer is redeployed with the same
+# tested image, rolled back with the backend, and the "indexing in progress"
+# guard also reads its logs and the index_jobs queue (INDEXER_MODE=external).
 
 export PATH=/usr/bin:/bin:/usr/local/bin:$HOME/.local/bin
 set -u
@@ -23,6 +29,14 @@ REJECTED=logs/.auto-deploy-rejected
 . scripts/common.sh
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
+
+INDEXER_MODE="$(env_get INDEXER_MODE)"
+INDEXER_MODE="${INDEXER_MODE:-embedded}"
+INDEXER=0
+case ",$(env_get COMPOSE_PROFILES)," in *,indexer,*) INDEXER=1 ;; esac
+docker inspect oncall-indexer >/dev/null 2>&1 && INDEXER=1
+SERVICES="backend"
+[ "$INDEXER" = "1" ] && SERVICES="backend indexer"
 
 # One run at a time — a test gate + health wait outlasts the cron minute.
 exec 9>logs/.auto-deploy.lock
@@ -66,10 +80,15 @@ notify() {
 # deploy_image REF — recreate the backend from REF (no build), wait up to
 # 180s for health (start_period is 120s). Returns 0 when healthy.
 deploy_image() {
-    BACKEND_IMAGE="$1" docker compose up -d --no-build backend >> "$LOG" 2>&1 || return 1
+    # shellcheck disable=SC2086  # SERVICES is a word list
+    BACKEND_IMAGE="$1" docker compose --profile indexer up -d --no-build $SERVICES >> "$LOG" 2>&1 || return 1
     for _ in $(seq 1 36); do
         sleep 5
-        [ "$(docker inspect oncall-backend --format '{{.State.Health.Status}}' 2>/dev/null)" = "healthy" ] && return 0
+        if [ "$(docker inspect oncall-backend --format '{{.State.Health.Status}}' 2>/dev/null)" = "healthy" ]; then
+            # the indexer has no HTTP healthcheck: running (not restarting) is the bar
+            [ "$INDEXER" = "1" ] || return 0
+            [ "$(docker inspect oncall-indexer --format '{{.State.Status}}' 2>/dev/null)" = "running" ] && return 0
+        fi
     done
     return 1
 }
@@ -99,9 +118,31 @@ RUNNING_ID=$(docker inspect oncall-backend --format '{{.Image}}')
 
 # Never deploy mid-indexing — a container restart loses build progress.
 # Patterns match all three indexing paths: full rebuild, incremental, semantic.
-if docker logs oncall-backend --since 10m 2>&1 | grep -qE "Embedded and inserted|Rebuilding semantic index|Building new graph|Indexed batch|Incremental reindex|Build FAILED"; then
-    log "new image waiting, indexing in progress — deferring"
+indexing_in_logs() {
+    docker logs "$1" --since 10m 2>&1 | grep -qE "Embedded and inserted|Rebuilding semantic index|Building new graph|Indexed batch|Incremental reindex|Build FAILED"
+}
+# External indexer: a running index_jobs row is authoritative (a long embed
+# can go quiet in the logs); the log grep covers older images.
+indexer_job_running() {
+    local pg_user n
+    pg_user="$(env_get POSTGRES_USER)"
+    n="$(docker exec oncall-postgres psql -U "${pg_user:-oncall}" -d oncall -tAc \
+        "SELECT COUNT(*) FROM index_jobs WHERE status = 'running'" 2>/dev/null)" || return 1
+    [ "${n:-0}" -gt 0 ]
+}
+if indexing_in_logs oncall-backend; then
+    log "new image waiting, indexing in progress (backend) — deferring"
     exit 0
+fi
+if [ "$INDEXER_MODE" = "external" ] || [ "$INDEXER" = "1" ]; then
+    if docker inspect oncall-indexer >/dev/null 2>&1 && indexing_in_logs oncall-indexer; then
+        log "new image waiting, indexing in progress (indexer logs) — deferring"
+        exit 0
+    fi
+    if indexer_job_running; then
+        log "new image waiting, an index job is running (index_jobs) — deferring"
+        exit 0
+    fi
 fi
 
 SHA=$(git rev-parse --short=8 HEAD)
@@ -119,7 +160,7 @@ if ! CODEGRAPH_TEST_IMAGE="$LATEST_ID" ./scripts/run-tests.sh tests/unit -q >> "
     exit 1
 fi
 
-log "deploying $SHA ($LATEST_ID)"
+log "deploying $SHA ($LATEST_ID) — services: $SERVICES"
 docker tag "$RUNNING_ID" "$IMAGE:last-good"
 
 if ! deploy_image "$IMAGE:$SHA"; then

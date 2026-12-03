@@ -39,7 +39,14 @@ def build_golden_set(has_symbol: Callable[[str], bool] | None = None) -> list[di
                 "SELECT query_text, symbol_id FROM search_feedback WHERE feedback = 1 AND symbol_id IS NOT NULL"
             )
             rows = cur.fetchall()
+    from app.security.registry import decrypt_row
+
     for row in rows:
+        try:
+            row = decrypt_row("search_feedback", row)
+        except Exception:
+            logger.warning("golden eval: search_feedback row failed to decrypt — skipped", exc_info=True)
+            continue
         query = (row["query_text"] or "").strip()
         symbol = (row["symbol_id"] or "").strip()
         if not query or any(query.lower().startswith(p) for p in _INTERNAL_QUERY_PREFIXES):

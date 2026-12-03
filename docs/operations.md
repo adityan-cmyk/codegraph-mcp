@@ -402,7 +402,8 @@ the gen the live server was still reading. Now:
 
 **Jobs** (`index_jobs`: id, kind, args, status `queued|running|done|failed`,
 timestamps, result, error): `full_rebuild`, `semantic_rebuild`,
-`incremental_ingest`, `replay`, `rollback`. A job still `running` when the
+`incremental_ingest`, `replay`, `rollback`, `rotate_keys` (encryption key
+rotation, [docs/encryption.md](encryption.md#rotation-runbook)). A job still `running` when the
 indexer starts is marked `failed` ("indexer restarted…") — never silently
 retried. The 202 body carries `indexer_alive` (from the indexer's heartbeat),
 so a queue nobody consumes is visible.
@@ -432,11 +433,13 @@ Migration notes:
 - `INDEX_REPLAY_ON_STARTUP` / `INDEX_ON_STARTUP` now apply to the indexer; the
   external-mode backend ignores them.
 - `scripts/nightly-sync.sh` handles both modes (202 → polls the job).
-  `auto-deploy.sh` still deploys only `backend`: in external mode a backend
-  deploy no longer interrupts builds, but the indexer keeps its image until
-  `BACKEND_IMAGE=<tested id> docker compose up -d --no-build indexer` (do it
-  when `GET /api/index/progress` shows no build). Its log-based "indexing in
-  progress" guard reads `oncall-backend` only.
+  `auto-deploy.sh` redeploys `backend` **and** `indexer` (same tested image
+  ID, rolled back together) when the `indexer` profile is enabled
+  (`COMPOSE_PROFILES` contains `indexer`, or an `oncall-indexer` container
+  exists). Its "indexing in progress" guard reads `oncall-backend` logs and,
+  with `INDEXER_MODE=external`, `oncall-indexer` logs plus any `running` row in
+  `index_jobs`. `auto-deploy-after-build.sh` watches `oncall-indexer` in
+  external mode and treats "job done + queue idle" as build finished.
 - Memory: both containers load the embedding model (~0.5 GB each); the
   backend's 3G limit can drop once it no longer embeds.
 
@@ -490,6 +493,7 @@ The system separates **source of truth** (postgres) from **derived indexes** (we
 - **Neo4j graph** rebuilds from postgres snapshot. Zero-downtime rebuild uses generation tagging.
 - **Build registry** tracks all builds with parent chains for rollback.
 - **Never wipe postgres** unless you want to re-parse the entire repository.
+- **Encrypted at rest** — code chunks, feedback text, email log and user attribution are encrypted per value; losing `ENCRYPTION_KEYS` makes them unrecoverable. See [encryption.md](encryption.md).
 
 ---
 
@@ -575,6 +579,17 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `EVAL_GATE_ENABLED` | `true` | Golden-eval gate before promoting a full build (see "Golden-eval gate") |
 | `EVAL_GATE_MAX_DROP` | `0.03` | Max absolute MRR drop candidate vs serving before the swap is refused |
 | `EVAL_GATE_MIN_CASES` | `20` | Smaller golden set → gate skipped (recorded), build proceeds |
+| `ENCRYPTION_KEYS` / `ENCRYPTION_KEYS_FILE` | — | Encryption-at-rest keyring, JSON `{id: b64 32-byte key}` or `{id: {"key", "created"}}`. Required outside `ENVIRONMENT=local` (backend + indexer refuse to start). See [encryption.md](encryption.md) |
+| `ENCRYPTION_ACTIVE_KEY` | — | Key id for new writes (optional with one key) |
+| `BLIND_INDEX_KEYS` / `BLIND_INDEX_KEYS_FILE` / `BLIND_INDEX_ACTIVE_KEY` | — | HMAC keys for lookup columns (query dedupe, user email). Required outside local |
+| `ENCRYPTION_KEY_MAX_AGE_DAYS` | `0` (off) | Warn (boot log; email from `rotate --report` / `rotate_keys` job) when the active key's `created` date is older |
+| `REDIS_PASSWORD` | — (required by compose) | Redis `requirepass`; embedded in `REDIS_URL`. URL-safe value |
+| `WEAVIATE_API_KEY` | — (required by compose) | Weaviate API key (anonymous access disabled) |
+| `BACKUP_AGE_RECIPIENTS` | — | Comma list of `age` recipients for `backup-postgres.sh`; unset = refuse unless `BACKUP_ALLOW_PLAINTEXT=1` |
+| `BACKUP_AGE_IDENTITY_FILE` | — | Host path of the age identity used by the nightly restore test |
+| `BACKUP_ALLOW_PLAINTEXT` | `0` | `1` = allow unencrypted dumps when no recipients are set |
+| `CADDY_TLS` / `CADDY_HOSTNAME` | `internal` / `localhost` | `tls` profile: Caddy certificate source and served name |
+| `BACKEND_BIND` / `GRAFANA_BIND` | `0.0.0.0` | Host interface for the plain 8000/8002 and 3000 ports (`127.0.0.1` behind Caddy) |
 | `RUST_IMAGE` (scripts) | `rust:1.100.1-bookworm` | Toolchain image for `generate-scip.sh` / `semver-checks.sh` |
 | `SEMVER_CHECKS_VERSION` (scripts) | `0.52.0` | cargo-semver-checks version; must support `RUST_IMAGE`'s rustdoc JSON format |
 
@@ -606,7 +621,7 @@ The unit suite includes tests that pin cross-component contracts so they cannot 
 
 ### Backups
 
-`scripts/backup-postgres.sh` (cron 01:00): nightly gzipped pg_dump to `backups/postgres/` with 7-day retention. Every dump is restore-tested immediately — restored into a scratch database with `ON_ERROR_STOP=1` (any SQL error fails the test), key tables counted; the scratch database is dropped on every exit path. Every failure emails an alert: dump error (the partial file is deleted), restore error, missing table, empty `index_snapshots`. The >25h staleness check runs at the **start** of each run, so it fires even when the dump itself keeps failing. Postgres is the source of truth; an untested backup is a hope, not a backup.
+`scripts/backup-postgres.sh` (cron 01:00): nightly gzipped pg_dump, **encrypted with `age`** to `BACKUP_AGE_RECIPIENTS` (`oncall-<stamp>.sql.gz.age`; refuses plaintext unless `BACKUP_ALLOW_PLAINTEXT=1` — key generation and restore in [encryption.md](encryption.md#backups)), to `backups/postgres/` with 7-day retention. Every dump is restore-tested immediately — restored into a scratch database with `ON_ERROR_STOP=1` (any SQL error fails the test), key tables counted; the scratch database is dropped on every exit path. Every failure emails an alert: dump error (the partial file is deleted), restore error, missing table, empty `index_snapshots`. The >25h staleness check runs at the **start** of each run, so it fires even when the dump itself keeps failing. Postgres is the source of truth; an untested backup is a hope, not a backup.
 
 **Off-site copy (optional, off by default)**: backups on the same machine as Postgres die with the machine. Set in `.env`:
 
@@ -656,6 +671,17 @@ re-lock.
 **Never** run pytest with the compose environment attached — test setup resets index singletons and will wipe live backends.
 
 `CODEGRAPH_TEST_ROOT=<checkout>` makes the runner mount another checkout's code (the autofix pipeline uses this to test a sandbox with the trusted runner); `CODEGRAPH_TEST_IMAGE` overrides the image (auto-deploy passes the candidate image ID).
+
+#### Integration tests (CI only)
+
+`backend/tests/integration` exercises the index lifecycle against **real** Postgres, Redis, Neo4j and Weaviate: full index of tiny Rust (+ Python, when the image has the tree-sitter grammar) git fixture repos, gen swap and N-1 retention, rollback, failed-build isolation, snapshot round-trip of edge relation/usage modes, the external-indexer job queue with an API-side pointer follower, feedback vote dedupe/caps, and the Redis query cache. Each test **wipes every backend** first, so the suite runs only in the CI `integration` job (`.github/workflows/ci.yml`) and refuses everywhere else:
+
+1. Without `CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS=1` **and** `CODEGRAPH_INTEGRATION_EPHEMERAL=1` the directory is not collected at all (no test module is imported, so nothing binds to a backend).
+2. With them, `conftest.py` aborts the run unless `CI=true`, `ENVIRONMENT=local`, and every backend host (`POSTGRES_DSN`, `REDIS_URL`, `NEO4J_URI`, `WEAVIATE_URL`) is its CI service hostname (`postgres`/`redis`/`neo4j`/`weaviate`) or localhost.
+3. At session start the backends must look fresh (a near-empty Neo4j, a short `build_registry`); a real deployment never does.
+4. The job runs pytest in the backend image on an `--internal` docker network that holds only the job's service containers (no published ports, no egress), with per-run throwaway credentials.
+
+Only after all of that does the suite lift the real-backend `reset()` guard (`app/core/test_guard.py`) for its own session — a full build resets its new gen, so the code under test cannot run with it. Embeddings use the model baked into the image when present, otherwise a deterministic fake (`CODEGRAPH_INTEGRATION_FAKE_EMBEDDER=1` forces the fake). The unit runner (`./scripts/run-tests.sh tests/unit`) never collects this directory. There is no supported way to run it locally.
 
 ### Cron scripts and `.env`
 

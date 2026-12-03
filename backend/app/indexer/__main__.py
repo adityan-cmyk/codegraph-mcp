@@ -35,6 +35,15 @@ def _preflight() -> int | None:
         return 2
     if settings.environment != "local" and not settings.api_auth_token:
         logger.warning("API_AUTH_TOKEN is unset — the API that enqueues jobs accepts unauthenticated requests")
+    # Encryption at rest: same fail-closed boot check as the API lifespan —
+    # the indexer writes encrypted chunk content and feedback rows.
+    from app.security.crypto import EncryptionConfigError, check_boot
+
+    try:
+        check_boot()
+    except EncryptionConfigError as exc:
+        logger.error("%s", exc)
+        return 2
     return None
 
 

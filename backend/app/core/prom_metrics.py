@@ -110,6 +110,9 @@ QUERY_CACHE_HITS = Counter("query_cache_hits_total", "Redis query cache hits")
 QUERY_CACHE_MISSES = Counter("query_cache_misses_total", "Redis query cache misses")
 QUERY_CACHE_ERRORS = Counter("query_cache_errors_total", "Redis query cache failures (degraded to compute)")
 
+EMBEDDING_CACHE_HITS = Counter("embedding_cache_hits_total", "Chunk embeddings served from the embedding cache")
+EMBEDDING_CACHE_MISSES = Counter("embedding_cache_misses_total", "Chunk embeddings computed by the model (cache miss)")
+
 INDEX_REBUILD_IN_PROGRESS = Gauge(
     "index_rebuild_in_progress",
     "1 while a graph or semantic index build is running (maintenance — tool latency alerts are gated on this)",

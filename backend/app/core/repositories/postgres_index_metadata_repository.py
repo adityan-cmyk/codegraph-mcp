@@ -5,6 +5,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.core.repositories.index_metadata_repository import IndexMetadataRepository
+from app.security.crypto import decrypt, encrypt
 from app.schemas.codebase import (
     CodeChunk,
     GraphEdge,
@@ -24,6 +25,28 @@ def _dedupe_edges(edges: list[GraphEdge]) -> list[GraphEdge]:
             seen.add(key)
             unique.append(edge)
     return unique
+
+
+# Source code at rest: chunk content is encrypted per value (AAD
+# "index_code_chunks.content"); symbol ids / file paths / lines stay
+# plaintext — they are the lookup and ordering keys. Plaintext rows written
+# before encryption pass through on read (docs/encryption.md).
+_CONTENT_CONTEXT = "index_code_chunks.content"
+
+
+def _chunk_params(snapshot_id: str, chunk: CodeChunk) -> tuple:
+    return (
+        snapshot_id,
+        chunk.symbol_id,
+        chunk.file_path,
+        chunk.language,
+        chunk.kind,
+        encrypt(chunk.content, _CONTENT_CONTEXT),
+        chunk.start_line,
+        chunk.end_line,
+        chunk.is_test,
+        chunk.visibility,
+    )
 
 
 def _edge_params(snapshot_id: str, edge: GraphEdge) -> tuple:
@@ -106,6 +129,12 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 cursor.execute("ALTER TABLE index_snapshots ADD COLUMN IF NOT EXISTS symbol_set_hash TEXT NOT NULL DEFAULT ''")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'")
+                # Single-column key for batched key rotation
+                # (python -m app.security.rotate walks by chunk_id).
+                cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS chunk_id BIGSERIAL")
+                cursor.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_code_chunks_chunk_id_idx ON index_code_chunks(chunk_id)"
+                )
                 # Edge relation + usage modes. Rows stored before this column
                 # existed default to 'calls' — every USES edge in a legacy
                 # snapshot replays as a CALLS edge until the next full index.
@@ -200,21 +229,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                         is_test, visibility
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    [
-                        (
-                            snapshot_id,
-                            chunk.symbol_id,
-                            chunk.file_path,
-                            chunk.language,
-                            chunk.kind,
-                            chunk.content,
-                            chunk.start_line,
-                            chunk.end_line,
-                            chunk.is_test,
-                            chunk.visibility,
-                        )
-                        for chunk in unique_chunks
-                    ],
+                    [_chunk_params(snapshot_id, chunk) for chunk in unique_chunks],
                 )
                 cursor.executemany(
                     """
@@ -269,7 +284,10 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 created_at=snapshot_row["created_at"],
                 last_indexed_commit=snapshot_row["last_indexed_commit"] or "",
                 symbol_set_hash=snapshot_row.get("symbol_set_hash") or "",
-                chunks=[CodeChunk.model_validate(row) for row in chunk_rows],
+                chunks=[
+                    CodeChunk.model_validate({**row, "content": decrypt(row["content"], _CONTENT_CONTEXT)})
+                    for row in chunk_rows
+                ],
                 graph_edges=[GraphEdge.model_validate(row) for row in edge_rows],
             )
 
@@ -333,21 +351,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                             is_test, visibility
                         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
-                        [
-                            (
-                                snapshot_id,
-                                chunk.symbol_id,
-                                chunk.file_path,
-                                chunk.language,
-                                chunk.kind,
-                                chunk.content,
-                                chunk.start_line,
-                                chunk.end_line,
-                                chunk.is_test,
-                                chunk.visibility,
-                            )
-                            for chunk in unique
-                        ],
+                        [_chunk_params(snapshot_id, chunk) for chunk in unique],
                     )
 
                 if modified_edges:

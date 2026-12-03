@@ -10,6 +10,11 @@ Accepted feedback is used to:
   2. Identify query expansion opportunities
   3. Trigger new builds with improved parameters
   4. Evaluate build quality for rollback decisions
+
+Encryption at rest: the free-text columns (pr_context, results_expected,
+improvement_suggestions, feedback_issues.summary) and the JSONB payloads
+(tools_called, results_used, tool_wins) are encrypted per value
+(app.security.registry); every reader decrypts via decrypt_rows().
 """
 
 import json
@@ -22,6 +27,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.core.config import settings
+from app.security.registry import decrypt_row, decrypt_rows, encrypt_value
 
 logger = logging.getLogger(__name__)
 
@@ -265,14 +271,14 @@ def submit_feedback(
                     feedback_id,
                     client_id,
                     identity,
-                    pr_context,
-                    json.dumps(tools_called),
-                    json.dumps(results_used),
-                    results_expected,
+                    encrypt_value("ai_feedback", "pr_context", pr_context),
+                    encrypt_value("ai_feedback", "tools_called", tools_called),
+                    encrypt_value("ai_feedback", "results_used", results_used),
+                    encrypt_value("ai_feedback", "results_expected", results_expected),
                     quality_rating,
-                    improvement_suggestions,
+                    encrypt_value("ai_feedback", "improvement_suggestions", improvement_suggestions),
                     datetime.now(UTC),
-                    json.dumps(tool_wins or []),
+                    encrypt_value("ai_feedback", "tool_wins", tool_wins or []),
                 ),
             )
             row = cur.fetchone()
@@ -424,6 +430,7 @@ def _claim_pending(limit: int) -> list[dict]:
             )
             rows = cur.fetchall()
         conn.commit()
+    rows = decrypt_rows("ai_feedback", rows)
     rows.sort(key=lambda r: r["created_at"])
     return rows
 
@@ -469,7 +476,7 @@ def _record_verdict(row: dict, score: float, reason: str | None, fb_type: str | 
                         INSERT INTO feedback_issues (feedback_id, issue_type, summary)
                         VALUES (%s, %s, %s)
                         """,
-                        (row.get("feedback_id"), fb_type, summary),
+                        (row.get("feedback_id"), fb_type, encrypt_value("feedback_issues", "summary", summary)),
                     )
             else:
                 cur.execute(
@@ -619,7 +626,7 @@ def get_accepted_feedback(limit: int = 100) -> list[dict]:
                 """,
                 (limit,),
             )
-            return cur.fetchall()
+            return decrypt_rows("ai_feedback", cur.fetchall())
 
 
 def get_unsynced_accepted_feedback(limit: int = 100) -> list[dict]:
@@ -641,7 +648,7 @@ def get_unsynced_accepted_feedback(limit: int = 100) -> list[dict]:
                 """,
                 (limit,),
             )
-            return cur.fetchall()
+            return decrypt_rows("ai_feedback", cur.fetchall())
 
 
 def mark_boost_applied(feedback_ids: list[str]) -> None:
@@ -712,7 +719,7 @@ def get_feedback_stats() -> dict[str, object]:
                 ORDER BY quality_score DESC LIMIT 5
                 """
             )
-            top_pending = cur.fetchall()
+            top_pending = decrypt_rows("ai_feedback", cur.fetchall())
             # The real backlog size — top_pending is LIMIT 5, so counting it
             # capped this at 5 and the >= 10 autobuild could never fire.
             cur.execute(
@@ -794,13 +801,14 @@ def get_recent_suggestions(hours: int = 24, limit: int = 10) -> list[dict]:
                 WHERE status = 'accepted'
                   AND created_at > NOW() - (%s || ' hours')::interval
                   AND improvement_suggestions IS NOT NULL
-                  AND length(trim(improvement_suggestions)) > 0
                 ORDER BY created_at DESC
                 LIMIT %s
                 """,
-                (str(hours), limit),
+                (str(hours), limit * 3),
             )
-            return cur.fetchall()
+            rows = decrypt_rows("ai_feedback", cur.fetchall())
+    # blank-text filter runs after decryption (ciphertext is never blank)
+    return [r for r in rows if str(r.get("improvement_suggestions") or "").strip()][:limit]
 
 
 def get_recent_issues(hours: int = 24) -> list[dict]:
@@ -818,7 +826,7 @@ def get_recent_issues(hours: int = 24) -> list[dict]:
                 """,
                 (str(hours),),
             )
-            return cur.fetchall()
+            return decrypt_rows("feedback_issues", cur.fetchall())
 
 
 def get_tool_win_stats() -> dict[str, object]:
@@ -835,7 +843,7 @@ def get_tool_win_stats() -> dict[str, object]:
             sample_findings: dict[str, list[str]] = {}
             reviews_with_wins = 0
             for row in cur.fetchall():
-                wins = row["tool_wins"] or []
+                wins = decrypt_row("ai_feedback", row)["tool_wins"] or []
                 if not wins:
                     continue
                 reviews_with_wins += 1
@@ -874,7 +882,7 @@ def get_recent_feedback(hours: int = 24, limit: int = 20) -> list[dict]:
                 """,
                 (str(hours), limit),
             )
-            return cur.fetchall()
+            return decrypt_rows("ai_feedback", cur.fetchall())
 
 
 def prune_old_rows(retention_days: int = 180) -> int:

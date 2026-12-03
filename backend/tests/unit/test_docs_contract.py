@@ -38,6 +38,6 @@ class ToolsDocContractTestCase(unittest.TestCase):
         from app.mcp.readonly_server import _TOOLS
         from app.mcp.tools_doc import MUTATING_TOOLS
 
-        self.assertEqual(len(_TOOLS), 31)
+        self.assertEqual(len(_TOOLS), 32)
         self.assertTrue(MUTATING_TOOLS.issubset(_TOOLS))
         self.assertEqual(len(MUTATING_TOOLS), 2)

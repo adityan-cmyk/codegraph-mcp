@@ -208,10 +208,12 @@ def _log_email(sender: str, recipient: str, subject: str, metadata: dict) -> Non
     if _in_tests():
         return
     try:
-        import json
-
         import psycopg
         from psycopg.rows import dict_row
+
+        # recipients, subject and the body copy in metadata are encrypted
+        # at rest (app/security/registry.py)
+        from app.security.registry import encrypt_value
 
         _ensure_email_log_schema()
         with psycopg.connect(settings.postgres_dsn, row_factory=dict_row) as conn:
@@ -221,7 +223,12 @@ def _log_email(sender: str, recipient: str, subject: str, metadata: dict) -> Non
                     INSERT INTO email_log (sender, recipient, subject, metadata)
                     VALUES (%s, %s, %s, %s)
                     """,
-                    (sender, recipient, subject, json.dumps(metadata)),
+                    (
+                        sender,
+                        encrypt_value("email_log", "recipient", recipient),
+                        encrypt_value("email_log", "subject", subject),
+                        encrypt_value("email_log", "metadata", metadata),
+                    ),
                 )
             conn.commit()
     except Exception:
@@ -542,7 +549,11 @@ def _usage_section() -> str:
             total = int(r.get(f"mcp:queries:total:{today}") or 0) + int(r.get(f"mcp:queries:total:{yesterday}") or 0)
             clients = int(r.scard("mcp:known_client_ips") or 0)
             text_key = f"mcp:queries:text:{today}"
-            top = r.hgetall(text_key) or {}
+            # fields are blind tokens + an encrypted label side hash
+            # (app/security/redis_fields.py); plaintext fields still read
+            from app.security.redis_fields import read_counts
+
+            top = read_counts(r, text_key)
         top_queries = sorted(top.items(), key=lambda kv: -int(kv[1]))[:5]
 
         cards = [

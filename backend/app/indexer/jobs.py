@@ -97,6 +97,17 @@ def run_job(job: IndexJob) -> dict:
         if isinstance(result, dict) and result.get("error"):
             raise RuntimeError(str(result["error"]))
         return _result_dict(result)
+    if job.kind == "rotate_keys":
+        # encryption key rotation (app/security/rotate.py): re-encrypt rows
+        # under old key ids, recompute blind indexes, refresh the
+        # encrypted_values_by_key gauge
+        from app.security.rotate import run_rotation
+
+        result = run_rotation(batch=int(args.get("batch") or 500), dry_run=bool(args.get("dry_run")),
+                              report_only=bool(args.get("report_only")))
+        if result.get("failed"):
+            raise RuntimeError(f"{result['failed']} value(s) could not be decrypted with the current keyring")
+        return result
     raise ValueError(f"unknown job kind {job.kind!r}")
 
 

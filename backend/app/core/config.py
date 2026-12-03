@@ -55,6 +55,13 @@ class Settings(BaseSettings):
     eval_gate_enabled: bool = True
     eval_gate_max_drop: float = 0.03
     eval_gate_min_cases: int = 20
+    # Embedding cache (app/rag/embedding_cache.py): Postgres table when
+    # INDEX_METADATA_BACKEND=postgres, else in-process dict. Entries unused
+    # for EMBED_CACHE_TTL_DAYS are pruned daily. Query embeddings use an
+    # in-process LRU of EMBED_QUERY_LRU_SIZE entries (0 disables).
+    embed_cache_enabled: bool = True
+    embed_cache_ttl_days: int = 30
+    embed_query_lru_size: int = 512
     codebase_root_path: str | None = None
     indexing_allowed_roots: list[str] = Field(default_factory=lambda: [str(ROOT_DIR)])
     redis_url: str = "redis://localhost:6379/0"
@@ -109,6 +116,23 @@ class Settings(BaseSettings):
     # Off by default: they leak filesystem paths and query text to clients.
     tool_error_tracebacks: bool = False
 
+    # Encryption at rest (app/security/crypto.py, docs/encryption.md). JSON
+    # {key_id: base64 32-byte key} (or {key_id: {"key": ..., "created":
+    # "YYYY-MM-DD"}}) inline or in a file (docker secret); *_ACTIVE_KEY picks
+    # the key for new writes. Unset outside ENVIRONMENT=local = refuse to start.
+    encryption_keys: str | None = None
+    encryption_keys_file: str | None = None
+    encryption_active_key: str | None = None
+    blind_index_keys: str | None = None
+    blind_index_keys_file: str | None = None
+    blind_index_active_key: str | None = None
+    # Warn (log + email, from rotation --report / the reinforcement tick)
+    # when the active key is older than this. 0 = never.
+    encryption_key_max_age_days: int = 0
+    # Weaviate API-key auth (AUTHENTICATION_APIKEY_* on the server). Empty =
+    # anonymous (local dev only).
+    weaviate_api_key: str | None = None
+
     # Tracing
     langfuse_enabled: bool = False
     langfuse_public_key: str | None = None
@@ -141,6 +165,11 @@ class Settings(BaseSettings):
     # index-python.scip, index-java.scip, index-typescript.scip).
     # SCIP_INDEX_PATH still wins for rust (legacy single-index setups).
     scip_index_dir: str = ""
+    # Cross-language HTTP links (client call site -> route handler CALLS
+    # edges, usage mode http_route). auto | true | false; see docs/languages.md.
+    codegraph_http_links: str = "auto"
+    # Comma list of path prefixes a proxy strips before the backend (/api).
+    codegraph_http_base_prefixes: str = ""
 
     # SMTP notifications
     smtp_host: str | None = None

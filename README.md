@@ -1,12 +1,12 @@
 # codegraph-mcp
 
-A stateless **MCP server** for code dependency graph analysis of Rust codebases (plus Python, Java, and TypeScript/React when enabled — see [Languages](#languages)) — blast radius, semantic search, PR diff analysis, a metal detector for bugs hiding in comments and dead code (TODOs, swallowed errors, stubs), and a reinforcement loop that improves search quality from AI agent feedback. **31 tools: 29 read-only analysis (including a local decision-model tool and the consolidated `search` / `blast_radius` entry points, whose per-mode tools remain as aliases); the two feedback tools write only to feedback tables.**
+A stateless **MCP server** for code dependency graph analysis of Rust codebases (plus Python, Java, and TypeScript/React when enabled — see [Languages](#languages)) — blast radius, semantic search, PR diff analysis, a metal detector for bugs hiding in comments and dead code (TODOs, swallowed errors, stubs), and a reinforcement loop that improves search quality from AI agent feedback. **32 tools: 30 read-only analysis (including a local decision-model tool and the consolidated `search` / `blast_radius` entry points, whose per-mode tools remain as aliases); the two feedback tools write only to feedback tables.**
 
 Since gen-9 the graph is **SCIP-refined**: a rust-analyzer index supplies type-resolved edges (trait dispatch, imports, cross-module calls) wherever available, and every edge carries its provenance (`scip` vs `regex`).
 
 > **Note:** the full on-call assistant (incident lifecycle, LLM agent, chat, eval suites) lives on the [`oncall-assistant`](../../tree/oncall-assistant) branch. This branch is the MCP server only.
 
-**Documentation:** [docs/tools.md](docs/tools.md) — tool reference (generated table + usage guide) · [docs/languages.md](docs/languages.md) — Python/Java/TypeScript support, symbol ids, per-language SCIP · [docs/operations.md](docs/operations.md) — runbooks and internals · [docs/security.md](docs/security.md) — hardening, access control, admin surfaces · [startup.md](startup.md) — from-scratch setup · [AGENTS.md](AGENTS.md) — PR-review workflow for AI agents
+**Documentation:** [docs/tools.md](docs/tools.md) — tool reference (generated table + usage guide) · [docs/languages.md](docs/languages.md) — Python/Java/TypeScript support, symbol ids, per-language SCIP · [docs/operations.md](docs/operations.md) — runbooks and internals · [docs/security.md](docs/security.md) — hardening, access control, admin surfaces · [docs/encryption.md](docs/encryption.md) — encryption at rest / in transit, key rotation, encrypted backups · [startup.md](startup.md) — from-scratch setup · [AGENTS.md](AGENTS.md) — PR-review workflow for AI agents
 
 ---
 
@@ -20,7 +20,7 @@ Since gen-9 the graph is **SCIP-refined**: a rust-analyzer index supplies type-r
 │                  │────▶│  per-IP token    │     │  ollama            │  decision model (nimble, digest-pinned)
 │                  │     │  buckets         │     │  Redis             │  query cache (tagged, compressed)
 │                  │     │  REST API :8000  │     └────────────────────┘
-│                  │     │  (31 tools)      │
+│                  │     │  (32 tools)      │
 └──────────────────┘     └──────────────────┘
 ```
 
@@ -69,6 +69,12 @@ SMTP_HOST=smtp.gmail.com
 SMTP_USER=you@gmail.com
 SMTP_PASSWORD=your-app-password
 SMTP_TO=["you@gmail.com"]
+# required by compose (docs/encryption.md)
+REDIS_PASSWORD=<openssl rand -hex 32>
+WEAVIATE_API_KEY=<openssl rand -hex 32>
+ENCRYPTION_KEYS={"k1":{"key":"<base64 32 bytes>","created":"2026-12-03"}}
+BLIND_INDEX_KEYS={"b1":{"key":"<base64 32 bytes>","created":"2026-12-03"}}
+BACKUP_AGE_RECIPIENTS=age1...
 ```
 
 Note: cron scripts never `source` `.env` — they read single keys (`KEY=value`, one per line, one optional pair of surrounding quotes stripped) via `scripts/common.sh`. Compose runs the backend with `ENVIRONMENT=production` unless `.env` sets `ENVIRONMENT=local`, so unset auth tokens make it refuse to start.
@@ -129,7 +135,7 @@ Add this to your `opencode.json`:
 }
 ```
 
-All 31 tools, their arguments, and usage guidance: **[docs/tools.md](docs/tools.md)** — the tool table there is generated from the live registry and contract-tested, so it cannot drift from the server.
+All 32 tools, their arguments, and usage guidance: **[docs/tools.md](docs/tools.md)** — the tool table there is generated from the live registry and contract-tested, so it cannot drift from the server.
 
 ---
 

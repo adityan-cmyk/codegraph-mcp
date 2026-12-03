@@ -26,6 +26,8 @@ pytest>=9.0.3
 prometheus_client
 # imported directly by app code (was only transitive via weaviate-client/hf-hub)
 httpx>=0.28.1
+# encryption at rest (app/security/crypto.py) — was only transitive
+cryptography>=49.0.0
 # multi-language parsing. NOTE: tree-sitter-language-pack 1.x downloads each
 # grammar on first use (not hash-locked) — prefetch at image build time.
 tree-sitter==0.27.0
