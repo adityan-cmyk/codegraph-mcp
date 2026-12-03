@@ -24,18 +24,27 @@ def recent_changes_near(symbol_id: str, days: int = 14, include_blast_radius: bo
     if chunk is None:
         return {"error": f"unknown symbol_id: {symbol_id} — call search_symbols first for the exact id"}
 
+    # multi-repo: git history, co-change and neighbor files are the symbol's
+    # own repository's (paths are repo-relative)
+    from app.core.repos import get_repo, in_repo, is_multi_repo, repo_of
+
+    repo_name = repo_of(symbol_id) if is_multi_repo() else None
+    repo_path = get_repo(repo_name).path if repo_name else None
+
     direct_files = {chunk.file_path}
     neighbor_files: set[str] = set()
     if include_blast_radius:
         neighborhood = graph_index.get_blast_radius(symbol_id)
         for nid in list(neighborhood.upstream) + list(neighborhood.downstream) + list(neighborhood.used_by) + list(neighborhood.uses):
+            if repo_name and not in_repo(nid, repo_name):
+                continue  # another repo's file (HTTP link) — not in this history
             nchunk = _symbol_chunk(nid)
             if nchunk and nchunk.file_path not in direct_files:
                 neighbor_files.add(nchunk.file_path)
 
     try:
         from app.rag.ingestion.git_ingestor import get_recent_history
-        history = get_recent_history(days)
+        history = get_recent_history(days, repo_path) if repo_path else get_recent_history(days)
     except Exception as exc:
         return {"error": f"git history unavailable: {exc}"}
 
@@ -80,11 +89,13 @@ def recent_changes_near(symbol_id: str, days: int = 14, include_blast_radius: bo
             else "no direct commits in window; blast-radius activity only"
         ),
     }
+    if repo_name:
+        result["repo"] = repo_name
 
     # Co-change partners: files that ship with this one — review them together.
     try:
         from app.rag.ingestion.git_ingestor import get_co_change_pairs
-        pairs = get_co_change_pairs(days)
+        pairs = get_co_change_pairs(days, repo_path) if repo_path else get_co_change_pairs(days)
         partners: dict[str, int] = {}
         for (a, b), n in pairs.items():
             if a == chunk.file_path:
@@ -109,11 +120,58 @@ def recent_changes_near(symbol_id: str, days: int = 14, include_blast_radius: bo
 # Idea 6: MCP tool chaining — analyze_pr_diff
 # ============================================================================
 
-def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True, overlay: bool = True) -> dict[str, object]:
-    """Analyze a git diff and return changed symbols with blast radius in one call. This is a chained tool that: (1) parses the diff for function/struct/trait names, (2) resolves them against the graph, (3) gets blast radius for each resolved symbol, (4) returns a combined impact report. PR mode (default) classifies every symbol as removed/added/renamed/modified: removed and renamed symbols are resolved against the master index (renames report old_symbol_id + renamed_to so you query callers of the OLD name), added symbols are listed as 'not in index'. Overlay (default on) rebuilds the post-PR version of each changed file in memory (server checkout + diff) and adds an `overlay` section: added/removed symbols, signature changes, NEW call edges the PR introduces (including new callers of existing symbols), removed edges, and per-symbol blast radius = indexed callers + PR-new callers - PR-removed callers; files whose base does not match fall back to hunk-only parsing and are listed in overlay.fallback_files. Use this instead of calling search_symbols + get_blast_radius separately. Provide the full git diff text."""
+def _infer_diff_repo(diff_text: str) -> tuple[str | None, dict | None]:
+    """Multi-repo: which repository a diff belongs to — the repo where most
+    of its paths exist (indexed or in the checkout). (name, None) or
+    (None, error payload)."""
+    from app.core.index_store import index_metadata_store
+    from app.core.repos import chunk_repo, repo_for_paths, repo_names
+    from app.rag.diff_parser import parse_unified_diff
+
+    paths: list[str] = []
+    for patch in parse_unified_diff(diff_text):
+        for p in (patch.old_path, patch.new_path):
+            if p and p not in paths:
+                paths.append(p)
+    indexed: dict[str, set[str]] = {}
+    try:
+        snapshot = index_metadata_store.load_snapshot()
+        for c in (snapshot.chunks if snapshot else []):
+            indexed.setdefault(chunk_repo(c), set()).add(c.file_path)
+    except Exception:
+        logger.debug("diff repo inference: snapshot unavailable", exc_info=True)
+    name, scores = repo_for_paths(paths, snapshot_files=indexed)
+    if name:
+        return name, None
+    return None, {
+        "error": "cannot tell which repository this diff belongs to"
+                 + (" — its paths match several repos equally" if any(scores.values()) else " — no repo has its paths"),
+        "hint": f"pass repo=<name>; configured repos: {', '.join(repo_names())}",
+        "repo_match_scores": scores,
+    }
+
+
+def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True, overlay: bool = True,
+                    repo: str = "") -> dict[str, object]:
+    """Analyze a git diff and return changed symbols with blast radius in one call. This is a chained tool that: (1) parses the diff for function/struct/trait names, (2) resolves them against the graph, (3) gets blast radius for each resolved symbol, (4) returns a combined impact report. PR mode (default) classifies every symbol as removed/added/renamed/modified: removed and renamed symbols are resolved against the master index (renames report old_symbol_id + renamed_to so you query callers of the OLD name), added symbols are listed as 'not in index'. Overlay (default on) rebuilds the post-PR version of each changed file in memory (server checkout + diff) and adds an `overlay` section: added/removed symbols, signature changes, NEW call edges the PR introduces (including new callers of existing symbols), removed edges, and per-symbol blast radius = indexed callers + PR-new callers - PR-removed callers; files whose base does not match fall back to hunk-only parsing and are listed in overlay.fallback_files. Multi-repo servers: pass repo (the repository the diff belongs to); when omitted it is inferred from the diff's paths, and an ambiguous diff is an error with a hint. Use this instead of calling search_symbols + get_blast_radius separately. Provide the full git diff text."""
+    from app.core.repos import is_multi_repo
+    from app.mcp.tools._common import _repo_filter
     from app.rag.diff_parser import resolve_diff_symbols
 
-    resolved = resolve_diff_symbols(diff_text, graph_index)
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return err
+    if not is_multi_repo():
+        resolved = resolve_diff_symbols(diff_text, graph_index)
+        repo_name = None
+    else:
+        if not repo_name:
+            repo_name, err = _infer_diff_repo(diff_text)
+            if err:
+                return err
+        from app.rag.repo_view import RepoGraphView, qualify_resolved
+
+        resolved = qualify_resolved(resolve_diff_symbols(diff_text, RepoGraphView(graph_index, repo_name)), repo_name)
 
     renamed = resolved.get("renamed_symbols", [])
     blast_radius_results: list[dict] = []
@@ -182,12 +240,18 @@ def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True,
         try:
             from app.rag.overlay import build_pr_overlay
 
-            overlay_section = build_pr_overlay(diff_text, graph_index, max_symbols=max_symbols)
+            if repo_name:
+                from app.core.repos import get_repo
+
+                overlay_section = build_pr_overlay(diff_text, graph_index, max_symbols=max_symbols,
+                                                   root=get_repo(repo_name).path or None, repo=repo_name)
+            else:
+                overlay_section = build_pr_overlay(diff_text, graph_index, max_symbols=max_symbols)
         except Exception as exc:  # the overlay is additive — never fail the tool over it
             logger.warning("PR overlay failed", exc_info=True)
             overlay_section = {"enabled": True, "status": "error", "note": f"overlay failed: {exc.__class__.__name__}"}
 
-    return _attach_stale_warning({
+    out = {
         "overlay": overlay_section if overlay else {"enabled": False},
         "changed_files": resolved["changed_files"],
         "resolved_symbols": blast_radius_results,
@@ -198,7 +262,11 @@ def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True,
         "summary": resolved["summary"],
         "high_risk_symbols": [r for r in blast_radius_results if r.get("risk_score") in ("high", "critical")],
         "change_type_breakdown": resolved.get("summary", {}).get("change_type_breakdown", {}),
-    })
+    }
+    if repo_name:
+        out["repo"] = repo_name
+        return _attach_stale_warning(out, repo=repo_name)
+    return _attach_stale_warning(out)
 
 
 def resolve_stacktrace(stacktrace: str, include_neighborhood: bool = False) -> dict[str, object]:

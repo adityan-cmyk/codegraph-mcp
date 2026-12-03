@@ -162,6 +162,12 @@ def rollback_build(reason: str = "manual rollback") -> dict[str, object]:
     we revert to the previous build's data without re-indexing.
     """
     from app.core import audit
+    from app.indexer.role import is_index_writer
     from app.rag.indexing_service import rollback_last_build
-    audit.record("index.rollback", "", {"reason": reason})
+    # One audit event per request: when this process is not the index writer
+    # (INDEXER_MODE=external) rollback_last_build enqueues the job, and
+    # enqueue_index_job records index_job.enqueue with kind=rollback and the
+    # reason — recording index.rollback here too double-counted it.
+    if is_index_writer():
+        audit.record("index.rollback", "", {"reason": reason})
     return rollback_last_build(reason=reason)

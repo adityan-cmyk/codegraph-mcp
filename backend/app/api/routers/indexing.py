@@ -64,6 +64,19 @@ def get_index_job(job_id: int) -> dict:
 
 @router.post("/repository", response_model=IndexingResult)
 async def index_repository(payload: IndexRepositoryRequest) -> IndexingResult:
+    from app.core.repos import is_multi_repo
+
+    if _external_indexer() and is_multi_repo():
+        # one gen holds every configured repo: validate them all now
+        from app.rag.indexing_service import _check_multi_repo_target
+
+        try:
+            _check_multi_repo_target(payload.repository_path)
+        except IndexingSecurityError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return _enqueue("full_rebuild", {})
     if _external_indexer():
         # validate here so a bad path is a 403/404 now, not a failed job later
         try:
@@ -196,25 +209,53 @@ def get_graph_neighborhood(symbol_id: str, depth: int = 1) -> GraphQueryResponse
     return GraphQueryResponse(symbol_id=symbol_id, depth=depth, neighborhoods=neighborhoods)
 
 
-@router.post("/ingest")
-def incremental_ingest() -> dict:
-    if _external_indexer():
-        return _enqueue("incremental_ingest")
-    audit.record("index.ingest", "", {"mode": "embedded"})
+def _validated_repo(repo: str | None) -> str | None:
+    from app.core.repos import UnknownRepoError, resolve_repo_arg
+
     try:
-        return ingest_incremental()
+        return resolve_repo_arg(repo)
+    except UnknownRepoError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post("/ingest")
+def incremental_ingest(repo: str | None = None) -> dict:
+    """Incremental git sync. Multi-repo (CODEGRAPH_REPOS): ?repo=<name>
+    syncs one repository; without it every repository is synced in turn."""
+    from app.core.repos import is_multi_repo
+
+    name = _validated_repo(repo) if is_multi_repo() else None
+    if _external_indexer():
+        return _enqueue("incremental_ingest", {"repo": name} if name else None)
+    audit.record("index.ingest", name or "", {"mode": "embedded"})
+    try:
+        return ingest_incremental(repo=name) if name else ingest_incremental()
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
 
 @router.get("/ingest/status")
 def ingest_status() -> dict:
+    from app.core.repos import configured_repos, is_multi_repo
+
     try:
         head = get_current_head()
     except Exception:
         head = "unknown"
-    return {
+    out: dict[str, object] = {
         "last_indexed_commit": get_last_indexed_commit(),
         "current_head": head,
         "up_to_date": get_last_indexed_commit() == head,
     }
+    if is_multi_repo():
+        repos: dict[str, dict] = {}
+        for cfg in configured_repos():
+            try:
+                repo_head = get_current_head(repo=cfg.name)
+            except Exception:
+                repo_head = "unknown"
+            last = get_last_indexed_commit(cfg.name)
+            repos[cfg.name] = {"last_indexed_commit": last, "current_head": repo_head, "up_to_date": last == repo_head}
+        out["repos"] = repos
+        out["up_to_date"] = all(r["up_to_date"] for r in repos.values())
+    return out

@@ -160,6 +160,10 @@ ENCRYPTION_KEY_MAX_AGE_DAYS = Gauge(
     "encryption_key_max_age_days",
     "ENCRYPTION_KEY_MAX_AGE_DAYS (0 = no limit)",
 )
+CLIENT_KEYS_EXPIRING_7D = Gauge(
+    "client_keys_expiring_7d",
+    "Active per-user client keys whose expires_at falls within the next 7 days (client_tokens)",
+)
 
 
 def exposition() -> tuple[bytes, str]:

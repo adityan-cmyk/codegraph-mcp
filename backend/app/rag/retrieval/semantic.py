@@ -39,10 +39,15 @@ class InMemorySemanticIndex:
                 return chunk
         return None
 
-    def query_chunks(self, query: str, *, limit: int = 5) -> list[SemanticMatch]:
+    def query_chunks(self, query: str, *, limit: int = 5, repo: str | None = None) -> list[SemanticMatch]:
         query_embedding = embed_text(query)
         scored = []
         for chunk, embedding in self._documents:
+            if repo:
+                from app.core.repos import chunk_repo
+
+                if chunk_repo(chunk) != repo:
+                    continue
             score = cosine_similarity(query_embedding, embedding)
             scored.append(
                 SemanticMatch(

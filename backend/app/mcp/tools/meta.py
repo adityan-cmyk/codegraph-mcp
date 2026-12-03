@@ -30,24 +30,45 @@ def get_graph_stats() -> dict[str, object]:
     return stats
 
 
-def get_crate_graph(crate: str = "", language: str = "") -> dict[str, object]:
-    """Workspace crate/package dependencies — Rust: Cargo.toml path deps and workspace-inherited deps between crates; Python: pyproject.toml/setup.cfg packages; Java: Maven pom.xml modules / Gradle settings.gradle includes; TypeScript/JS: package.json workspaces / pnpm-workspace.yaml — with dependents and module-level cycles. Cross-crate/package changes are riskier: a unit with many internal dependents has a wider blast radius. Call without arguments for the full workspace summary with cycles (Rust first; other indexed languages when there is no Cargo workspace); pass a crate/package name (e.g. 'common') for its dependencies, dependents, and cycle membership; pass language='python'|'java'|'typescript' to pick a non-Rust manifest graph. Read-only, safe to call anytime."""
+def get_crate_graph(crate: str = "", language: str = "", repo: str = "") -> dict[str, object]:
+    """Workspace crate/package dependencies — Rust: Cargo.toml path deps and workspace-inherited deps between crates; Python: pyproject.toml/setup.cfg packages; Java: Maven pom.xml modules / Gradle settings.gradle includes; TypeScript/JS: package.json workspaces / pnpm-workspace.yaml — with dependents and module-level cycles. Cross-crate/package changes are riskier: a unit with many internal dependents has a wider blast radius. Call without arguments for the full workspace summary with cycles (Rust first; other indexed languages when there is no Cargo workspace); pass a crate/package name (e.g. 'common') for its dependencies, dependents, and cycle membership; pass language='python'|'java'|'typescript' to pick a non-Rust manifest graph. Multi-repo servers: manifests are read from one repository — pass repo (default: the first configured repo). Read-only, safe to call anytime."""
+    from app.core.repos import UnknownRepoError, get_repo, is_multi_repo, repo_error
+
     language = (language or "").strip().lower()
+    repo_path = None
+    if is_multi_repo():
+        try:
+            cfg = get_repo((repo or "").strip() or None)
+        except UnknownRepoError as exc:
+            return repo_error(exc)
+        result = _crate_graph_for(crate, language, cfg.path)
+        if isinstance(result, dict):
+            result["repo"] = cfg.name
+        return result
+    if (repo or "").strip():
+        try:
+            get_repo(repo.strip())
+        except UnknownRepoError as exc:
+            return repo_error(exc)
+    return _crate_graph_for(crate, language, repo_path)
+
+
+def _crate_graph_for(crate: str, language: str, repo_path: str | None) -> dict[str, object]:
     if language and language not in ("rust", "rs"):
-        return _language_module_graph(language, crate)
+        return _language_module_graph(language, crate, repo_path)
     try:
         from app.rag.ingestion.crate_graph import load_crate_graph, crate_edges
-        graph = load_crate_graph()
+        graph = load_crate_graph(repo_path) if repo_path else load_crate_graph()
     except Exception as exc:
         if not language:
-            fallback = _fallback_language_module_graph(crate)
+            fallback = _fallback_language_module_graph(crate, repo_path)
             if fallback is not None:
                 return fallback
         return {"error": f"crate graph unavailable: {exc}"}
 
     if not graph:
         if not language:
-            fallback = _fallback_language_module_graph(crate)
+            fallback = _fallback_language_module_graph(crate, repo_path)
             if fallback is not None:
                 return fallback
         return {"error": "no workspace members found — is this a Cargo workspace?"}
@@ -55,7 +76,7 @@ def get_crate_graph(crate: str = "", language: str = "") -> dict[str, object]:
     return _crate_graph_summary(graph, crate_edges(graph), crate)
 
 
-def _fallback_language_module_graph(crate: str) -> dict[str, object] | None:
+def _fallback_language_module_graph(crate: str, repo_path: str | None = None) -> dict[str, object] | None:
     """No Cargo workspace: answer from the first other indexed language that
     has a manifest graph (CODEGRAPH_LANGUAGES)."""
     try:
@@ -65,13 +86,13 @@ def _fallback_language_module_graph(crate: str) -> dict[str, object] | None:
     for lang in active_languages():
         if lang == "rust":
             continue
-        result = _language_module_graph(lang, crate)
+        result = _language_module_graph(lang, crate, repo_path)
         if "error" not in result and "note" not in result:
             return result
     return None
 
 
-def _language_module_graph(language: str, crate: str) -> dict[str, object]:
+def _language_module_graph(language: str, crate: str, repo_path: str | None = None) -> dict[str, object]:
     try:
         from app.rag.languages import get_adapter
 
@@ -85,7 +106,7 @@ def _language_module_graph(language: str, crate: str) -> dict[str, object]:
 
         from app.rag.indexing_service import resolve_repository_path
 
-        graph = adapter.load_manifest_graph(Path(resolve_repository_path(None)))
+        graph = adapter.load_manifest_graph(Path(resolve_repository_path(repo_path)))
     except Exception as exc:
         return {"error": f"{adapter.name} module graph unavailable: {exc}", "language": adapter.name}
     if not graph:
@@ -175,7 +196,7 @@ _USAGE_MODE_WEIGHTS = {
 }
 
 
-def compute_coverage(repository_path: str, chunks: list) -> dict[str, object]:
+def compute_coverage(repository_path: str, chunks: list, languages: list[str] | None = None) -> dict[str, object]:
     """Coverage: set difference over one universe of file paths (all .rs
     files, tests included). The old check excluded tests from `disk` but
     counted test + .sql paths in `files_indexed` — different universes, so
@@ -216,7 +237,7 @@ def compute_coverage(repository_path: str, chunks: list) -> dict[str, object]:
         from app.rag.languages import active_languages, get_adapter
 
         per_lang: dict[str, dict[str, object]] = {}
-        for lang in active_languages():
+        for lang in (languages if languages is not None else active_languages()):
             if lang == "rust":
                 continue
             adapter = get_adapter(lang)
@@ -246,13 +267,23 @@ def get_index_meta() -> dict[str, object]:
     # retries and can block ~60s when it is down
     gen = getattr(graph_index._active(), "_gen", 0)
 
+    from app.core.repos import is_multi_repo
+
+    multi = is_multi_repo()
+    repos_meta: dict[str, dict] | None = _per_repo_meta(snapshot) if multi else None
     try:
         from app.rag.ingestion.git_ingestor import get_last_indexed_commit, get_current_head
-        last_commit = get_last_indexed_commit()
-        try:
-            head = get_current_head()
-        except Exception:
-            head = "unknown"
+        if repos_meta:
+            # top-level commit fields mirror the first repo (legacy readers)
+            first = next(iter(repos_meta.values()))
+            last_commit = first.get("_last_full", "")
+            head = first.get("_head_full", "unknown")
+        else:
+            last_commit = get_last_indexed_commit()
+            try:
+                head = get_current_head()
+            except Exception:
+                head = "unknown"
     except Exception:
         last_commit = ""
         head = "unknown"
@@ -266,7 +297,7 @@ def get_index_meta() -> dict[str, object]:
 
     # Coverage: files on disk vs indexed — one path universe, tests included.
     coverage = None
-    if snapshot and snapshot.repository_path:
+    if snapshot and snapshot.repository_path and not multi:
         try:
             coverage = compute_coverage(snapshot.repository_path, snapshot.chunks)
         except Exception:
@@ -274,7 +305,10 @@ def get_index_meta() -> dict[str, object]:
 
     # Commit drift: how many commits HEAD is ahead of the indexed commit.
     commits_behind = None
-    if last_commit and head and head != "unknown" and last_commit != head:
+    if multi:
+        behind = [r["commits_behind"] for r in (repos_meta or {}).values() if isinstance(r.get("commits_behind"), int)]
+        commits_behind = sum(behind) if behind else None
+    elif last_commit and head and head != "unknown" and last_commit != head:
         try:
             import subprocess as _sp
 
@@ -310,6 +344,8 @@ def get_index_meta() -> dict[str, object]:
     # after any formula change. Live graph-vs-snapshot is the drift detector.
     stored_hash_stale = bool(stored_hash and snapshot_hash and stored_hash != snapshot_hash)
     commit_fresh = bool(last_commit) and head != "unknown" and last_commit == head
+    if repos_meta:
+        commit_fresh = all(r.get("commit_matches_head") for r in repos_meta.values())
     symbol_set_drift = None
     if snapshot_hash and graph_hash and snapshot_hash != graph_hash:
         from app.schemas.codebase import is_graph_eligible
@@ -320,7 +356,7 @@ def get_index_meta() -> dict[str, object]:
             "hint": "graph and snapshot disagree — stale symbols on one side; run POST /api/index/rebuild to resync",
         }
 
-    return {
+    result = {
         "graph_gen": gen,
         "classifier_version": _CLASSIFIER_VERSION,
         "last_indexed_commit": last_commit[:12],
@@ -351,3 +387,63 @@ def get_index_meta() -> dict[str, object]:
             "incremental_ingest",
         ],
     }
+    if repos_meta is not None:
+        result["features"].append("multi_repo")
+        result["repos"] = {
+            name: {k: v for k, v in info.items() if not k.startswith("_")} for name, info in repos_meta.items()
+        }
+    return result
+
+
+def _per_repo_meta(snapshot) -> dict[str, dict]:
+    """Multi-repo freshness + coverage, one entry per configured repo:
+    path, branch, last_indexed_commit, current_head, commits_behind,
+    commit_matches_head, symbols, files_indexed, coverage."""
+    import subprocess as _sp
+
+    from app.core.repos import chunks_of, configured_repos
+    from app.rag.ingestion.git_ingestor import get_current_head, get_last_indexed_commit
+    from app.rag.languages import configured_languages
+
+    out: dict[str, dict] = {}
+    for cfg in configured_repos():
+        last = get_last_indexed_commit(cfg.name)
+        try:
+            head = get_current_head(repo=cfg.name)
+        except Exception:
+            head = "unknown"
+        behind = None
+        if last and head != "unknown" and last != head:
+            try:
+                res = _sp.run(
+                    ["git", "-C", cfg.path, "rev-list", "--count", f"{last}..{head}"],  # noqa: S607
+                    capture_output=True, text=True, timeout=10,
+                )
+                if res.returncode == 0 and res.stdout.strip().isdigit():
+                    behind = int(res.stdout.strip())
+            except Exception:
+                logger.debug("non-fatal error swallowed", exc_info=True)
+        elif last and last == head:
+            behind = 0
+        chunks = chunks_of(snapshot.chunks, cfg.name) if snapshot else []
+        coverage = None
+        if snapshot:
+            try:
+                langs = [lang for lang in configured_languages(cfg.path, cfg.languages)]
+                coverage = compute_coverage(cfg.path, chunks, languages=langs)
+            except Exception:
+                logger.debug("coverage unavailable for repo %s", cfg.name, exc_info=True)
+        out[cfg.name] = {
+            "path": cfg.path,
+            "branch": cfg.branch,
+            "last_indexed_commit": last[:12],
+            "current_head": head[:12],
+            "commits_behind": behind,
+            "commit_matches_head": bool(last) and head != "unknown" and last == head,
+            "symbols": len(chunks),
+            "files_indexed": len({c.file_path for c in chunks}),
+            "coverage": coverage,
+            "_last_full": last,
+            "_head_full": head,
+        }
+    return out

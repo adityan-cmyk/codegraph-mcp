@@ -41,9 +41,13 @@ from app.mcp.tools._common import (  # noqa: F401
     _iter_snapshot_chunks,
     _MAX_PER_DIRECTION,
     _MAX_TRAVERSE_NEIGHBORHOODS,
+    _repo_filter,
+    _repo_freshness,
+    _REPO_FRESHNESS_CACHE,
     _sccs,
     _short_name,
     _stale_index_warning,
+    _stale_repos_warning,
     _symbol_chunk,
     _test_symbol_ids,
     _TEST_SYMBOLS_CACHE,
@@ -54,6 +58,7 @@ from app.mcp.tools.search import (  # noqa: F401
     search_symbols_batch,
     search_symbols_enhanced,
     semantic_search,
+    _graph_search,
     _rerank_via_sidecar,
 )
 from app.mcp.tools.content import (  # noqa: F401
@@ -85,11 +90,13 @@ from app.mcp.tools.quality import (  # noqa: F401
     _ASSERT_RE,
     _extract_assertions,
     _NON_RUST_ASSERT_RE,
+    _repo_hotspots,
 )
 from app.mcp.tools.pr import (  # noqa: F401
     analyze_pr_diff,
     recent_changes_near,
     resolve_stacktrace,
+    _infer_diff_repo,
     _resolve_language_frame,
 )
 from app.mcp.tools.meta import (  # noqa: F401
@@ -98,10 +105,12 @@ from app.mcp.tools.meta import (  # noqa: F401
     get_graph_stats,
     get_index_meta,
     _CLASSIFIER_VERSION,
+    _crate_graph_for,
     _crate_graph_summary,
     _EMBED_MODEL_REF,
     _fallback_language_module_graph,
     _language_module_graph,
+    _per_repo_meta,
     _USAGE_MODE_WEIGHTS,
 )
 from app.mcp.tools.feedback import (  # noqa: F401

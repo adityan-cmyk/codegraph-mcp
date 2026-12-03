@@ -254,6 +254,27 @@ class AuditHooksTestCase(unittest.TestCase):
         self.assertNotIn(created["token"], blob, "plaintext secrets never reach the audit log")
         self.assertNotIn(rotated["token"], blob)
 
+    def test_external_rollback_audited_once(self):
+        """INDEXER_MODE=external: the router delegates (enqueue) — one event,
+        index_job.enqueue with the rollback kind + reason, not two."""
+        from app.api.routers import feedback
+
+        with patch("app.core.config.settings.indexer_mode", "external"):
+            out = feedback.rollback_build(reason="bad build")
+        self.assertTrue(out["queued"])
+        self.assertEqual(self._actions(), ["index_job.enqueue"])
+        ev = self.audit.list_events()[0]
+        self.assertEqual(ev["details"]["kind"], "rollback")
+        self.assertEqual(ev["details"]["args"], {"reason": "bad build"})
+
+    def test_embedded_rollback_audited_once(self):
+        from app.api.routers import feedback
+
+        with patch("app.core.config.settings.indexer_mode", "embedded"), \
+             patch("app.rag.indexing_service.rollback_last_build", lambda reason: {"rolled_back": True}):
+            feedback.rollback_build(reason="manual")
+        self.assertEqual(self._actions(), ["index.rollback"])
+
     def test_index_job_enqueue_and_outcome_audited(self):
         from app.core.repositories.index_control_repository import IndexJob
         from app.indexer import jobs

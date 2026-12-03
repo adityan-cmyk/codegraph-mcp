@@ -189,28 +189,55 @@ def get_symbol_content(symbol_id: str, start_line: int | None = None, end_line: 
 # Idea 9: File path → symbols inverse lookup
 # ============================================================================
 
-def get_symbols_in_file(file_path: str) -> dict[str, object]:
-    """List all symbols defined in a given file. Use this to resolve a diff's file path to the exact symbols that changed — avoids guessing symbol names. Provide a file path like 'crates/common/src/redis/wrapper.rs'."""
+def get_symbols_in_file(file_path: str, repo: str = "") -> dict[str, object]:
+    """List all symbols defined in a given file. Use this to resolve a diff's file path to the exact symbols that changed — avoids guessing symbol names. Provide a file path like 'crates/common/src/redis/wrapper.rs'. Multi-repo servers: paths are repo-relative, so pass repo when the same path exists in several repositories (otherwise the repo is inferred and reported)."""
     from app.core.index_store import index_metadata_store
+    from app.core.repos import chunk_repo, is_multi_repo
+    from app.mcp.tools._common import _repo_filter
 
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return {**err, "file_path": file_path}
     snapshot = index_metadata_store.load_snapshot()
     if snapshot is None:
         return {"error": "No index snapshot found.", "file_path": file_path}
 
+    multi = is_multi_repo()
     normalized = file_path.lstrip("/").strip()
-    symbols: list[dict] = []
+    matched: list = []
     for chunk in snapshot.chunks:
         if chunk.file_path == normalized or chunk.file_path.endswith(normalized) or normalized.endswith(chunk.file_path):
-            symbols.append({
-                "symbol_id": chunk.symbol_id,
-                "kind": chunk.kind,
-                "start_line": chunk.start_line,
-                "end_line": chunk.end_line,
-            })
+            if multi and repo_name and chunk_repo(chunk) != repo_name:
+                continue
+            matched.append(chunk)
+
+    inferred = None
+    if multi:
+        repos = sorted({chunk_repo(c) for c in matched})
+        if len(repos) > 1:
+            return {
+                "error": f"file path {file_path!r} matches files in several repos: {', '.join(repos)}",
+                "hint": "pass repo=<name> to pick one",
+                "file_path": file_path,
+                "repos": repos,
+            }
+        inferred = repos[0] if repos else repo_name
+
+    symbols: list[dict] = []
+    for chunk in matched:
+        symbols.append({
+            "symbol_id": chunk.symbol_id,
+            "kind": chunk.kind,
+            "start_line": chunk.start_line,
+            "end_line": chunk.end_line,
+        })
 
     symbols.sort(key=lambda s: s["start_line"])
-    return {
+    out: dict[str, object] = {
         "file_path": file_path,
         "symbols_found": len(symbols),
         "symbols": symbols,
     }
+    if multi and inferred:
+        out["repo"] = inferred
+    return out

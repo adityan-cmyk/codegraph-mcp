@@ -61,3 +61,42 @@ write_backup_status() {
     chmod 644 "$tmp"
     mv -f "$tmp" "$file"
 }
+
+# codegraph_repos_tsv JSON — one line per CODEGRAPH_REPOS entry:
+#   name<TAB>container_path<TAB>branch<TAB>languages<TAB>scip_dir
+# Empty JSON prints nothing (single-repo mode). The JSON travels as an env
+# var and is parsed by python3 — never spliced into shell or Python source.
+codegraph_repos_tsv() {
+    REPOS_JSON="$1" python3 -c '
+import json, os, re, sys
+raw = os.environ.get("REPOS_JSON", "").strip()
+if not raw:
+    sys.exit(0)
+repos = json.loads(raw)
+if not isinstance(repos, list):
+    sys.exit("CODEGRAPH_REPOS must be a JSON list")
+for r in repos:
+    name = str(r.get("name") or "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", name):
+        sys.exit(f"invalid repo name {name!r} in CODEGRAPH_REPOS")
+    fields = [name, str(r.get("path") or ""), str(r.get("branch") or "main"),
+              str(r.get("languages") or ""), str(r.get("scip_dir") or "")]
+    if any(c in f for f in fields for c in "\t\n\r"):
+        sys.exit("control characters in CODEGRAPH_REPOS")
+    print("\t".join(fields))
+'
+}
+
+# repo_host_path CONTAINER_PATH — host checkout behind a container repo path:
+# /repos/codebase -> $CODEBASE_REPO_PATH, /repos/all/<dir> -> $CODEBASE_REPOS_DIR/<dir>
+# (the docker-compose.yml mounts). Anything else, or a path with "..", fails.
+repo_host_path() {
+    local p="$1"
+    case "$p" in
+        *..*) echo "repo path $p must not contain '..'" >&2; return 1 ;;
+        /repos/codebase) printf '%s' "${CODEBASE_REPO_PATH:?CODEBASE_REPO_PATH must be set}" ;;
+        /repos/codebase/*) printf '%s/%s' "${CODEBASE_REPO_PATH:?CODEBASE_REPO_PATH must be set}" "${p#/repos/codebase/}" ;;
+        /repos/all/*) printf '%s/%s' "${CODEBASE_REPOS_DIR:?set CODEBASE_REPOS_DIR (host dir mounted at /repos/all)}" "${p#/repos/all/}" ;;
+        *) echo "repo path $p is not under /repos/codebase or /repos/all (see docker-compose.yml)" >&2; return 1 ;;
+    esac
+}

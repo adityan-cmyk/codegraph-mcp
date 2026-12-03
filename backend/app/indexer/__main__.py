@@ -86,25 +86,33 @@ def _wait_for_no_embedded_writer(store, stop: threading.Event) -> bool:
     return False
 
 
+def _repo_dirs() -> list[str]:
+    """Checkouts to index: every CODEGRAPH_REPOS path, else CODEBASE_ROOT_PATH."""
+    from app.core.repos import configured_repos, is_multi_repo
+
+    if is_multi_repo():
+        return [r.path for r in configured_repos() if r.path]
+    return [settings.codebase_root_path] if settings.codebase_root_path else []
+
+
 def _git_safe_directory() -> None:
-    if not settings.codebase_root_path:
-        return
-    try:
-        # fixed argv, shell=False (same call as app/main.py)
-        subprocess.run(  # noqa: S603
-            ["git", "config", "--global", "--add", "safe.directory", settings.codebase_root_path],  # noqa: S607
-            capture_output=True, check=False, timeout=5,
-        )
-    except Exception:
-        logger.debug("non-fatal error swallowed", exc_info=True)
+    for repo_dir in _repo_dirs():
+        try:
+            # fixed argv, shell=False (same call as app/main.py)
+            subprocess.run(  # noqa: S603
+                ["git", "config", "--global", "--add", "safe.directory", repo_dir],  # noqa: S607
+                capture_output=True, check=False, timeout=5,
+            )
+        except Exception:
+            logger.debug("non-fatal error swallowed", exc_info=True)
 
 
 def _startup_index() -> None:
     from app.rag.indexing_service import index_rust_repository, replay_indexes_from_storage
 
     try:
-        if settings.index_on_startup and settings.codebase_root_path:
-            logger.info("Auto-indexing repository on startup: %s", settings.codebase_root_path)
+        if settings.index_on_startup and _repo_dirs():
+            logger.info("Auto-indexing repository on startup: %s", ", ".join(_repo_dirs()))
             index_rust_repository(None)
         elif settings.index_replay_on_startup:
             logger.info("Replaying indexes from storage on startup (INDEX_REPLAY_ON_STARTUP)")

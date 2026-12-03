@@ -63,6 +63,15 @@ class Settings(BaseSettings):
     embed_cache_ttl_days: int = 30
     embed_query_lru_size: int = 512
     codebase_root_path: str | None = None
+    # Multi-repo indexing (app/core/repos.py, docs/operations.md "Multiple
+    # repositories"). CODEGRAPH_REPOS: JSON list of {"name", "path",
+    # "branch", "languages", "scip_dir"}; plain str so pydantic-settings
+    # never JSON-decodes it itself. Unset = one implicit repo named
+    # CODEGRAPH_REPO_NAME at CODEBASE_ROOT_PATH (historical behavior, ids
+    # unprefixed). With >1 repo symbol ids become "<repo>//<id>".
+    codegraph_repos: str = ""
+    codegraph_repo_name: str = "default"
+    codebase_git_branch: str = "master"
     indexing_allowed_roots: list[str] = Field(default_factory=lambda: [str(ROOT_DIR)])
     redis_url: str = "redis://localhost:6379/0"
     weaviate_url: str = "http://localhost:8080"

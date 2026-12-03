@@ -570,6 +570,62 @@ groups:
       summary: "active data-encryption key is older than ENCRYPTION_KEY_MAX_AGE_DAYS \u2014 rotate it (docs/encryption.md#rotation-runbook)"
     labels:
       severity: warning
+  - uid: client-keys-expiring
+    title: "Per-user client key expires within 7 days"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "max(client_keys_expiring_7d)"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 0
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 0s
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "{{ $values.A.Value }} active per-user key(s) expire within 7 days \u2014 extend with PUT /api/admin/users/{id}/expiry?days=N or rotate (docs/operations.md#access-keys-token-rotation--audit-log)"
+    labels:
+      severity: warning
   - uid: backup-local-stale
     title: "Local Postgres backup older than 26h"
     condition: B

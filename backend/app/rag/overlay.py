@@ -236,9 +236,50 @@ def _indexed_dependents(graph_index, symbol_id: str) -> set[str]:
 # --- entry point ----------------------------------------------------------------
 
 
-def build_pr_overlay(diff_text: str, graph_index, *, max_symbols: int = 10, root: str | None = None) -> dict[str, object]:
-    """Post-PR overlay for a unified diff. See the module docstring."""
-    from app.rag.languages import active_languages, adapter_for_path, get_adapter
+def build_pr_overlay(diff_text: str, graph_index, *, max_symbols: int = 10, root: str | None = None,
+                     repo: str | None = None) -> dict[str, object]:
+    """Post-PR overlay for a unified diff. See the module docstring.
+
+    repo (multi-repo): the repository the diff belongs to — its checkout is
+    `root`, its languages are used, and the overlay runs in its LOCAL id
+    space (app.rag.repo_view); every id in the result is then repo-prefixed."""
+    from app.core.repos import id_prefix
+
+    if repo and id_prefix(repo):
+        from app.rag.repo_view import RepoGraphView
+
+        result = _build_pr_overlay(diff_text, RepoGraphView(graph_index, repo), max_symbols=max_symbols,
+                                   root=root, repo=repo)
+        return _qualify_overlay(result, repo)
+    return _build_pr_overlay(diff_text, graph_index, max_symbols=max_symbols, root=root)
+
+
+def _qualify_overlay(result: dict[str, object], repo: str) -> dict[str, object]:
+    from app.core.repos import qualify
+
+    def q(sid):
+        return qualify(repo, sid) if isinstance(sid, str) else sid
+
+    for key in ("added_symbols", "removed_symbols", "signature_changes", "body_changes"):
+        for item in result.get(key) or []:
+            item["symbol_id"] = q(item.get("symbol_id"))
+    for key in ("new_call_edges", "removed_call_edges", "new_uses_edges", "removed_uses_edges"):
+        for item in result.get(key) or []:
+            item["source"], item["target"] = q(item.get("source")), q(item.get("target"))
+    callers = result.get("new_callers_of_existing_symbols")
+    if isinstance(callers, dict):
+        result["new_callers_of_existing_symbols"] = {q(k): [q(v) for v in vals] for k, vals in callers.items()}
+    for item in result.get("blast_radius") or []:
+        item["symbol_id"] = q(item.get("symbol_id"))
+        for key in ("pr_new_callers", "pr_removed_callers", "callers", "callers_not_touched_by_pr"):
+            item[key] = [q(v) for v in item.get(key) or []]
+    result["repo"] = repo
+    return result
+
+
+def _build_pr_overlay(diff_text: str, graph_index, *, max_symbols: int = 10, root: str | None = None,
+                      repo: str | None = None) -> dict[str, object]:
+    from app.rag.languages import active_languages, adapter_for_path, configured_languages, get_adapter
 
     limits = overlay_limits()
     result: dict[str, object] = {"enabled": True, "limits": limits}
@@ -253,7 +294,16 @@ def build_pr_overlay(diff_text: str, graph_index, *, max_symbols: int = 10, root
 
     adapters = []
     unavailable: dict[str, str] = {}
-    for lang in active_languages():
+    if repo:
+        from app.core.repos import get_repo
+
+        try:
+            languages = configured_languages(root, get_repo(repo).languages)
+        except Exception:
+            languages = active_languages()
+    else:
+        languages = active_languages()
+    for lang in languages:
         try:
             adapter = get_adapter(lang)
             if lang in ("python", "java", "typescript"):
@@ -335,6 +385,10 @@ def build_pr_overlay(diff_text: str, graph_index, *, max_symbols: int = 10, root
 
         snapshot = index_metadata_store.load_snapshot()
         indexed_chunks = list(snapshot.chunks) if snapshot else []
+        if repo:
+            from app.core.repos import chunks_of, localize_chunk
+
+            indexed_chunks = [localize_chunk(c) for c in chunks_of(indexed_chunks, repo)]
     except Exception:
         logger.warning("PR overlay: index snapshot unavailable", exc_info=True)
         indexed_chunks = []

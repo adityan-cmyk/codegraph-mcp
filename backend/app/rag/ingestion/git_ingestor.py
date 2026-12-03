@@ -22,8 +22,17 @@ def _validate_commit(ref: str) -> str:
     return ref
 
 
-def get_current_head(repository_path: str | None = None) -> str:
-    repo_path = resolve_repository_path(repository_path)
+def _repo_path_arg(repository_path: str | None, repo: str | None) -> str | None:
+    """repo name -> its configured path (multi-repo); else repository_path."""
+    if repo:
+        from app.core.repos import get_repo
+
+        return get_repo(repo).path or repository_path
+    return repository_path
+
+
+def get_current_head(repository_path: str | None = None, repo: str | None = None) -> str:
+    repo_path = resolve_repository_path(_repo_path_arg(repository_path, repo))
     result = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=repo_path,
@@ -37,15 +46,48 @@ def get_current_head(repository_path: str | None = None) -> str:
     return result.stdout.strip()
 
 
-def get_last_indexed_commit() -> str:
+def get_last_indexed_commit(repo: str | None = None) -> str:
+    """The active snapshot's indexed commit — per repo with several repos
+    (repo None there = the first repo, mirrored in last_indexed_commit)."""
     snapshot = index_metadata_store.load_snapshot()
-    return snapshot.last_indexed_commit if snapshot else ""
+    if not snapshot:
+        return ""
+    if repo:
+        from app.core.repos import is_multi_repo
+
+        if is_multi_repo():
+            return (snapshot.repo_commits or {}).get(repo, "")
+    return snapshot.last_indexed_commit
+
+
+def _repo_languages_for_path(repository_path) -> str | None:
+    """A CODEGRAPH_REPOS entry's own `languages` for the repo at this path."""
+    if repository_path is None:
+        return None
+    try:
+        from pathlib import Path
+
+        from app.core.repos import configured_repos, is_multi_repo
+
+        if not is_multi_repo():
+            return None
+        target = Path(repository_path).expanduser().resolve()
+        for repo in configured_repos():
+            if repo.path and Path(repo.path).expanduser().resolve() == target:
+                return repo.languages
+    except Exception:
+        logger.debug("repo language lookup failed", exc_info=True)
+    return None
 
 
 def _source_filter(repository_path=None):
-    """Enabled-language source predicate (CODEGRAPH_LANGUAGES; default .rs)."""
+    """Enabled-language source predicate (CODEGRAPH_LANGUAGES or the repo's
+    own languages; default .rs)."""
     from app.rag.languages import source_path_filter
 
+    languages = _repo_languages_for_path(repository_path)
+    if languages:
+        return source_path_filter(repository_path, languages)
     return source_path_filter(repository_path)
 
 
@@ -117,12 +159,13 @@ def get_deleted_files(from_commit: str, repository_path: str | None = None) -> l
     return get_changed_and_deleted_files(from_commit, repository_path)[1]
 
 
-def _expand_with_dependents(changed_files: list[str]) -> list[str]:
+def _expand_with_dependents(changed_files: list[str], repo: str | None = None) -> list[str]:
     """Walk the graph to find all files that depend on changed files.
 
     If File B changes, File A (which calls or uses B) must also be re-embedded
     because its semantic context has changed. Without this, a Sev-1 incident in
-    File A would retrieve stale vectors.
+    File A would retrieve stale vectors. Multi-repo: paths are `repo`'s;
+    dependents in other repos (HTTP links) are not re-extracted here.
     """
     snapshot = index_metadata_store.load_snapshot()
     if snapshot is None:
@@ -130,9 +173,14 @@ def _expand_with_dependents(changed_files: list[str]) -> list[str]:
 
     changed_set = set(changed_files)
 
+    chunks = snapshot.chunks
+    if repo:
+        from app.core.repos import chunks_of
+
+        chunks = chunks_of(chunks, repo)
     symbol_to_file: dict[str, str] = {}
     changed_symbols: list[str] = []
-    for chunk in snapshot.chunks:
+    for chunk in chunks:
         symbol_to_file[chunk.symbol_id] = chunk.file_path
         if chunk.file_path in changed_set:
             changed_symbols.append(chunk.symbol_id)
@@ -154,14 +202,55 @@ def _expand_with_dependents(changed_files: list[str]) -> list[str]:
     return sorted(changed_set | dependent_files)
 
 
-def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
-    last_commit = get_last_indexed_commit()
+def ingest_incremental(repository_path: str | None = None, repo: str | None = None) -> dict[str, object]:
+    """Incremental git sync. Multi-repo: `repo` (or a repository_path that
+    is one of CODEGRAPH_REPOS) syncs that repo against its own last indexed
+    commit; neither syncs every repo in turn."""
+    from app.core.repos import UnknownRepoError, configured_repos, is_multi_repo
+
+    if not is_multi_repo():
+        return _ingest_one(repository_path, None)
+    try:
+        if repo:
+            from app.core.repos import get_repo
+
+            cfg = get_repo(repo)
+            return _ingest_one(cfg.path, cfg.name)
+        if repository_path:
+            target = resolve_repository_path(repository_path)
+            for cfg in configured_repos():
+                if resolve_repository_path(cfg.path) == target:
+                    return _ingest_one(cfg.path, cfg.name)
+            return {"status": "error", "error": "repository_path is not one of the configured CODEGRAPH_REPOS"}
+    except UnknownRepoError as exc:
+        return {"status": "error", "error": str(exc)}
+    results: dict[str, dict] = {}
+    for cfg in configured_repos():
+        try:
+            result = _ingest_one(cfg.path, cfg.name)
+        except Exception as exc:
+            logger.error("Incremental ingest of repo %s failed", cfg.name, exc_info=True)
+            result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        results[cfg.name] = result
+        if result.get("status") == "full_reindex_complete":
+            break  # the full build indexed every repo
+    errors = {name: r.get("error") for name, r in results.items() if r.get("status") == "error"}
+    out: dict[str, object] = {"status": "multi_repo", "repos": results}
+    if errors:
+        out["status"] = "error"
+        out["error"] = "; ".join(f"{name}: {err}" for name, err in errors.items())
+    return out
+
+
+def _ingest_one(repository_path: str | None, repo: str | None) -> dict[str, object]:
+    """One repository's sync (repo None = single-repo mode, historical)."""
+    last_commit = get_last_indexed_commit(repo)
     if not last_commit:
         logger.info("No previous indexed commit — running full reindex")
         try:
             from app.rag.indexing_service import index_rust_repository
             repo_path = resolve_repository_path(repository_path)
-            result = index_rust_repository(str(repo_path))
+            result = index_rust_repository(None if repo else str(repo_path))
             head = get_current_head(repository_path)
             return {
                 "status": "full_reindex_complete",
@@ -193,7 +282,7 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         return {"status": "error", "error": str(exc)}
 
     if not directly_changed and not deleted:
-        _update_last_commit(head_commit)
+        _update_last_commit(head_commit, repo)
         from app.core.notifications import notify_sync_up_to_date
         notify_sync_up_to_date(head_commit)
         return {"status": "up_to_date", "last_commit": last_commit, "head_commit": head_commit}
@@ -202,7 +291,10 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
     # incremental pass — it treats a missing file as deleted and drops its
     # symbols from snapshot, graph, Weaviate and observations. Their callers
     # are dependents too.
-    changed = sorted(set(_expand_with_dependents(directly_changed + deleted)) | set(deleted))
+    changed = sorted(set(
+        _expand_with_dependents(directly_changed + deleted, repo) if repo
+        else _expand_with_dependents(directly_changed + deleted)
+    ) | set(deleted))
 
     logger.info(
         "Incremental ingest: %d directly changed + dependents = %d total, %d deleted (from %s to %s)",
@@ -234,7 +326,9 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
                 return []
             changed_set = set(directly_changed)
             impacted = []
-            for chunk in snapshot.chunks:
+            from app.core.repos import chunks_of
+
+            for chunk in (chunks_of(snapshot.chunks, repo) if repo else snapshot.chunks):
                 if chunk.file_path in changed_set:
                     nb = graph_index.get_blast_radius(chunk.symbol_id)
                     callers = len(nb.upstream) + len(nb.used_by)
@@ -255,7 +349,8 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
 
     try:
         if changed:
-            result = incremental_update_symbols(changed, repository_path)
+            result = (incremental_update_symbols(changed, repository_path, repo=repo) if repo
+                      else incremental_update_symbols(changed, repository_path))
             logger.info(
                 "Incremental reindex complete: %d symbols, %d edges",
                 result.symbols_indexed, result.graph_edges,
@@ -282,7 +377,7 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         notify_build_failed("incremental", str(exc), trigger="nightly_sync")
         raise
 
-    _update_last_commit(head_commit)
+    _update_last_commit(head_commit, repo)
 
     # git data changed — cached churn-dependent answers are stale now
     try:
@@ -292,7 +387,7 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
-    return {
+    out = {
         "status": "incremental_update",
         "from_commit": last_commit,
         "to_commit": head_commit,
@@ -301,10 +396,18 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         "total_reindexed": len(changed),
         "deleted_files": deleted,
     }
+    if repo:
+        out["repo"] = repo
+    return out
 
 
-def _update_last_commit(commit: str) -> None:
+def _update_last_commit(commit: str, repo: str | None = None) -> None:
     # Targeted pointer update — this used to rewrite the entire snapshot.
+    if repo:
+        from app.core.repos import default_repo_name
+
+        index_metadata_store.update_repo_commit(repo, commit, mirror_legacy=repo == default_repo_name())
+        return
     index_metadata_store.update_last_indexed_commit(commit)
 
 

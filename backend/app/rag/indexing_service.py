@@ -427,7 +427,19 @@ def _should_skip_edge_extraction(chunk: CodeChunk) -> bool:
 
 
 def _chunk_graph_metadata(chunk: CodeChunk) -> dict:
-    """Graph-node properties for a chunk — shared by full and incremental builds."""
+    """Graph-node properties for a chunk — shared by full and incremental builds.
+    Multi-repo chunks (repo set) also carry `repo` and a repo-qualified
+    module; single-repo metadata is unchanged (stores fill in the name)."""
+    meta = _chunk_graph_metadata_base(chunk)
+    if chunk.repo:
+        from app.core.repos import qualify
+
+        meta["repo"] = chunk.repo
+        meta["module"] = qualify(chunk.repo, meta["module"])
+    return meta
+
+
+def _chunk_graph_metadata_base(chunk: CodeChunk) -> dict:
     return {
         "kind": chunk.kind,
         "file_path": chunk.file_path,
@@ -442,7 +454,7 @@ def _chunk_graph_metadata(chunk: CodeChunk) -> dict:
         "start_line": chunk.start_line,
         "end_line": chunk.end_line,
         # adapter ids are '<module>::<Name>...' with no '::' inside the module
-        "module": chunk.symbol_id.split("::", 1)[0],
+        "module": chunk.symbol_id.split("::", 1)[0].rpartition("//")[2] if chunk.repo else chunk.symbol_id.split("::", 1)[0],
         "is_test": chunk.is_test,
         "visibility": chunk.visibility,
         "language": chunk.language,
@@ -620,7 +632,7 @@ def _prepare_graph_edges(
         #     exactly this hole (gen 16, 2026-10-19).
         covered_sources = [
             c.symbol_id for c in snapshot.chunks
-            if c.file_path in covered_files and (c.symbol_id in calls_by_source or c.symbol_id in uses_with_modes_by_source)
+            if _file_key_of(c) in covered_files and (c.symbol_id in calls_by_source or c.symbol_id in uses_with_modes_by_source)
         ]
         matched_sources = [sid for sid in covered_sources if scip_edges.get(sid)]
         if covered_sources and len(matched_sources) < len(covered_sources) * 0.5:
@@ -633,7 +645,7 @@ def _prepare_graph_edges(
         else:
             merged_sources = 0
             for chunk in snapshot.chunks:
-                if chunk.file_path in covered_files:
+                if _file_key_of(chunk) in covered_files:
                     sid = chunk.symbol_id
                     replacement = scip_edges.get(sid) or []
                     if not replacement:
@@ -789,7 +801,7 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
                 calls=calls_by_source.get(chunk.symbol_id, []),
                 uses_with_modes=uses_with_modes_by_source.get(chunk.symbol_id, []),
                 metadata=_chunk_graph_metadata(chunk),
-                edge_source="scip" if chunk.file_path in covered_files else "regex",
+                edge_source="scip" if _file_key_of(chunk) in covered_files else "regex",
                 call_modes=call_modes_by_source.get(chunk.symbol_id),
             )
 
@@ -1019,10 +1031,56 @@ def _abort_graph_build(new_graph, build_id: str | None, exc: Exception) -> None:
         logger.warning("Failed to send build-failure notification", exc_info=True)
 
 
+def _file_key_of(chunk) -> str:
+    """File key matching _load_scip_refinement's covered set: the path, or
+    "<repo>//<path>" with several repos (equal paths in two repos)."""
+    from app.core.repos import chunk_repo, file_key, is_multi_repo
+
+    if not is_multi_repo():
+        return chunk.file_path
+    return file_key(chunk_repo(chunk), chunk.file_path)
+
+
+def _load_scip_refinement_multi(snapshot, languages: list[str]) -> tuple | None:
+    """Multi-repo SCIP: each repo with a scip_dir is refined from
+    <scip_dir>/index-<lang>.scip against its own chunks (local ids, as the
+    index knows them); edges come back repo-prefixed, covered files as
+    repo-qualified keys. Repos without scip_dir keep extractor edges."""
+    from types import SimpleNamespace
+
+    from app.core.repos import chunks_of, configured_repos, file_key, localize_chunk, qualify
+
+    merged_edges: dict = {}
+    merged_covered: set[str] = set()
+    merged_stats: dict[str, int] = {}
+    loaded = False
+    for repo in configured_repos():
+        if not repo.scip_dir:
+            continue
+        view = SimpleNamespace(chunks=[localize_chunk(c) for c in chunks_of(snapshot.chunks, repo.name)])
+        for language in languages:
+            result = _load_scip_refinement_for(view, language, index_dir=repo.scip_dir)
+            if result is None:
+                continue
+            loaded = True
+            edges, covered, stats = result
+            for sid, targets in edges.items():
+                merged_edges.setdefault(qualify(repo.name, sid), []).extend(
+                    (qualify(repo.name, t), rel) for t, rel in targets
+                )
+            merged_covered |= {file_key(repo.name, f) for f in covered}
+            for key, value in stats.items():
+                if isinstance(value, int):
+                    merged_stats[key] = merged_stats.get(key, 0) + value
+    if not loaded:
+        return None
+    return merged_edges, merged_covered, merged_stats
+
+
 def _load_scip_refinement(snapshot) -> tuple | None:
     """(scip_edges, covered_files, stats) merged over every language in
     CODEGRAPH_SCIP_LANGUAGES (default: rust iff SCIP_REFINE_ENABLED) — or
-    None when unavailable/disabled."""
+    None when unavailable/disabled. Multi-repo: per repo, from its scip_dir."""
     try:
         from app.rag.languages import scip_languages
 
@@ -1030,6 +1088,10 @@ def _load_scip_refinement(snapshot) -> tuple | None:
     except Exception:
         logger.warning("SCIP refinement: bad CODEGRAPH_SCIP_LANGUAGES — skipping", exc_info=True)
         return None
+    from app.core.repos import is_multi_repo
+
+    if is_multi_repo():
+        return _load_scip_refinement_multi(snapshot, languages)
     merged_edges: dict = {}
     merged_covered: set[str] = set()
     merged_stats: dict[str, int] = {}
@@ -1051,10 +1113,10 @@ def _load_scip_refinement(snapshot) -> tuple | None:
     return merged_edges, merged_covered, merged_stats
 
 
-def _load_scip_refinement_for(snapshot, language: str) -> tuple | None:
+def _load_scip_refinement_for(snapshot, language: str, index_dir: str | None = None) -> tuple | None:
     from app.rag.languages import get_adapter, scip_index_path_for
 
-    path = scip_index_path_for(language)
+    path = scip_index_path_for(language, index_dir) if index_dir else scip_index_path_for(language)
     if not path:
         return None
     import os
@@ -1362,11 +1424,11 @@ def index_rust_repository(repository_path: str | None = None) -> IndexingResult:
         _REBUILD_MUTEX.release()
 
 
-def _index_rust_repository_locked(repository_path: str | None = None) -> IndexingResult:
-    target_path = resolve_repository_path(repository_path)
-    from app.rag.languages import enabled_adapters
-
-    adapters = enabled_adapters(target_path)
+def _extract_repository(target_path: Path, adapters: list, http_scanner, *, link_http: bool = True
+                        ) -> tuple[list[CodeChunk], list[GraphEdge], int]:
+    """Extract one repository: (chunks, edges, files indexed), ids LOCAL to
+    the repo (no repo prefix). link_http=False leaves the HTTP link pass to
+    the caller (multi-repo links clients against every repo's handlers)."""
     rust_files = _discover_source_files(target_path, adapters)
     sql_files = _discover_sql_files(target_path)
 
@@ -1378,8 +1440,6 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
     # the Rust regex builder below
     lang_extractions: dict = {}
     from app.rag.languages import http_links
-
-    http_scanner = http_links.make_scanner(adapters)  # None when CODEGRAPH_HTTP_LINKS=false
 
     for file_path in rust_files + sql_files:
         relative_path = file_path.relative_to(target_path).as_posix()
@@ -1420,7 +1480,8 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
         )
     graph_edges.extend(_language_edges(lang_extractions, all_chunks))
     # cross-language client -> route-handler CALLS (usage mode http_route)
-    graph_edges.extend(http_links.safe_link(http_scanner, all_chunks))
+    if link_http:
+        graph_edges.extend(http_links.safe_link(http_scanner, all_chunks))
 
     # SQL structure: migration touches table, column belongs to table, and
     # sea-orm entity fields map to same-named columns. Edges targeting nothing
@@ -1433,17 +1494,116 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
         logger.warning("SQL entity linking failed", exc_info=True)
     known_ids = {c.symbol_id for c in all_chunks}
     graph_edges.extend(e for e in sql_edges if e.target_symbol_id in known_ids)
+    return all_chunks, graph_edges, len(rust_files) + len(sql_files)
 
-    head_commit = _git_head_commit(target_path)
 
+def _resolve_repo_paths() -> list[tuple[object, Path]]:
+    """[(RepoConfig, resolved path)] — every configured repo must lie within
+    INDEXING_ALLOWED_ROOTS and exist."""
+    from app.core.repos import configured_repos
+
+    out = []
+    for repo in configured_repos():
+        path = resolve_repository_path(repo.path)
+        if not path.is_dir():
+            raise FileNotFoundError(f"repository {repo.name!r} path {repo.path} does not exist")
+        out.append((repo, path))
+    return out
+
+
+def _check_multi_repo_target(repository_path: str | None) -> None:
+    """Multi-repo full builds index every configured repo into one gen. An
+    explicit repository_path must be one of them (or a parent-less alias of
+    one) — anything else is refused rather than silently ignored."""
+    repo_paths = _resolve_repo_paths()  # every repo: allowed root + exists
+    if not repository_path:
+        return
+    target = resolve_repository_path(repository_path)
+    for _repo, path in repo_paths:
+        if path == target:
+            return
+    raise IndexingSecurityError(
+        "repository_path is not one of the configured CODEGRAPH_REPOS — a multi-repo build always "
+        "indexes every configured repository; omit repository_path"
+    )
+
+
+def _build_multi_repo_snapshot(repository_path: str | None = None) -> tuple[IndexSnapshot, list[tuple[object, Path]]]:
+    """Extract every configured repo (local ids), prefix ids with the repo,
+    then link HTTP clients against route handlers of ALL repos (the only
+    edges that cross repos)."""
+    from app.core.repos import qualify_chunk, qualify_edge
+    from app.rag.languages import enabled_adapters, http_links
+
+    _check_multi_repo_target(repository_path)
+    repo_paths = _resolve_repo_paths()
+    all_chunks: list[CodeChunk] = []
+    graph_edges: list[GraphEdge] = []
+    files_indexed = 0
+    commits: dict[str, str] = {}
+    link_parts: list[tuple[str, object, list[CodeChunk]]] = []
+    for repo, path in repo_paths:
+        adapters = enabled_adapters(path, repo.languages)
+        scanner = http_links.make_scanner(adapters)
+        chunks, edges, n_files = _extract_repository(path, adapters, scanner, link_http=False)
+        link_parts.append((repo.name, scanner, chunks))
+        all_chunks.extend(qualify_chunk(c, repo.name) for c in chunks)
+        graph_edges.extend(qualify_edge(e, repo.name) for e in edges)
+        files_indexed += n_files
+        commits[repo.name] = _git_head_commit(path)
+        logger.info("Repo %s: %d files, %d symbols, %d edges", repo.name, n_files, len(chunks), len(edges))
+    graph_edges.extend(http_links.safe_link_across(link_parts))
+    first = repo_paths[0][0].name
     snapshot = IndexSnapshot(
-        repository_path=str(target_path),
-        files_indexed=len(rust_files) + len(sql_files),
+        repository_path=";".join(str(p) for _r, p in repo_paths),
+        files_indexed=files_indexed,
         chunks=all_chunks,
         graph_edges=graph_edges,
-        last_indexed_commit=head_commit,
+        last_indexed_commit=commits.get(first, ""),
+        repo_commits=commits,
         symbol_set_hash=compute_symbol_set_hash(all_chunks),
     )
+    return snapshot, repo_paths
+
+
+def _sync_observations_all(snapshot: IndexSnapshot, repo_paths) -> None:
+    """Metal-detector pass for every repo (single repo: the historical call)."""
+    from app.core.repos import chunks_of, file_key
+    from app.rag.ingestion import observation_store
+
+    if len(repo_paths) == 1:
+        observation_store.sync_observations(repo_paths[0][1], snapshot.chunks)
+        return
+    for repo, path in repo_paths:
+        observation_store.sync_observations(
+            path, chunks_of(snapshot.chunks, repo.name), key_prefix=file_key(repo.name, ""),
+        )
+
+
+def _index_rust_repository_locked(repository_path: str | None = None) -> IndexingResult:
+    from app.core.repos import is_multi_repo
+
+    if is_multi_repo():
+        snapshot, repo_paths = _build_multi_repo_snapshot(repository_path)
+    else:
+        target_path = resolve_repository_path(repository_path)
+        from app.rag.languages import enabled_adapters, http_links
+
+        adapters = enabled_adapters(target_path)
+        http_scanner = http_links.make_scanner(adapters)  # None when CODEGRAPH_HTTP_LINKS=false
+        all_chunks, graph_edges, files_indexed = _extract_repository(target_path, adapters, http_scanner)
+
+        head_commit = _git_head_commit(target_path)
+
+        snapshot = IndexSnapshot(
+            repository_path=str(target_path),
+            files_indexed=files_indexed,
+            chunks=all_chunks,
+            graph_edges=graph_edges,
+            last_indexed_commit=head_commit,
+            symbol_set_hash=compute_symbol_set_hash(all_chunks),
+        )
+        repo_paths = [(None, target_path)]
     # A CANDIDATE: replay and every reader keep using the active snapshot
     # (the tree the serving build came from) until this build is promoted —
     # the promotion transaction activates it; any failure discards it.
@@ -1451,8 +1611,7 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
     try:
         # Metal-detector pass: TODOs, swallowed errors, stubs, commented-out code.
         try:
-            from app.rag.ingestion import observation_store
-            observation_store.sync_observations(target_path, snapshot.chunks)
+            _sync_observations_all(snapshot, repo_paths)
         except Exception:
             logger.warning("Observation sync failed (full index)", exc_info=True)
 
@@ -1763,44 +1922,51 @@ def _restore_parent_snapshot(active: dict, parent: dict) -> str | None:
 def incremental_update_symbols(
     modified_files: list[str],
     repository_path: str | None = None,
+    repo: str | None = None,
 ) -> IndexingResult:
-    """Update only the symbols in modified files without full reindex."""
+    """Update only the symbols in modified files without full reindex.
+    Multi-repo: `repo` names the repository the (repo-relative) paths belong
+    to; required with several repos unless repository_path identifies it."""
     _assert_index_writer("incremental update")
     if not _REBUILD_MUTEX.acquire(blocking=False):
         raise RebuildInProgressError("a graph rebuild is already in progress — retry the incremental sync after it completes")
     try:
-        return _incremental_update_symbols_locked(modified_files, repository_path)
+        return _incremental_update_symbols_locked(modified_files, repository_path, repo)
     finally:
         _REBUILD_MUTEX.release()
 
 
-def _incremental_update_symbols_locked(
-    modified_files: list[str],
-    repository_path: str | None = None,
-) -> IndexingResult:
-    target_path = resolve_repository_path(repository_path)
-    snapshot = index_metadata_store.load_snapshot()
-    if snapshot is None:
-        # The caller holds _REBUILD_MUTEX — index_rust_repository would try to
-        # re-acquire the same non-reentrant lock and raise a bogus
-        # RebuildInProgressError, so the nightly never re-indexed a fresh store.
-        return _index_rust_repository_locked(repository_path)
+class _IncrementalDelta:
+    """What one repo's incremental pass changes, in that repo's LOCAL id
+    space (single-repo mode: the only id space)."""
 
-    existing_chunks = list(snapshot.chunks)
-    existing_edges = list(snapshot.graph_edges)
-    
-    modified_symbol_ids: set[str] = set()
-    # (symbol_id, file_path) of symbols deleted from source — the pair is the
-    # unit of removal so a pathless id shared by two files loses only the row
-    # for the file it disappeared from.
-    removed_symbols: set[tuple[str, str]] = set()
-    removed_files: list[str] = []
-    new_chunks: list[CodeChunk] = []
+    def __init__(self) -> None:
+        self.new_chunks: list[CodeChunk] = []
+        self.removed_symbols: set[tuple[str, str]] = set()
+        self.removed_files: list[str] = []
+        self.modified_symbol_ids: set[str] = set()
+        self.new_edges: list[GraphEdge] = []
+        self.existing_chunks: list[CodeChunk] = []
+        self.all_chunks: list[CodeChunk] = []
+
+    @property
+    def removed_ids(self) -> set[str]:
+        return {sid for sid, _ in self.removed_symbols}
+
+    @property
+    def gone_sources(self) -> set[str]:
+        return self.modified_symbol_ids | self.removed_ids
+
+
+def _compute_incremental(target_path: Path, existing_chunks: list[CodeChunk], modified_files: list[str],
+                         adapters: list, http_edges) -> _IncrementalDelta:
+    """Re-extract `modified_files` of one repo against its existing chunks.
+    http_edges(all_chunks, modified_symbol_ids) -> HTTP CALLS edges out of
+    the modified symbols (appended in their own id space)."""
+    delta = _IncrementalDelta()
+    existing_chunks = list(existing_chunks)
     incremental_sql_edges: list[GraphEdge] = []
     import_maps: dict[str, dict[str, str]] = {}
-    from app.rag.languages import enabled_adapters
-
-    incremental_adapters = enabled_adapters(target_path)
     incremental_lang_extractions: dict = {}
 
     for file_path_str in modified_files:
@@ -1808,13 +1974,13 @@ def _incremental_update_symbols_locked(
         old_ids = {c.symbol_id for c in existing_chunks if c.file_path == file_path_str}
         if not absolute_path.exists():
             # File deleted from source — everything it owned goes with it.
-            removed_symbols |= {(sid, file_path_str) for sid in old_ids}
-            removed_files.append(file_path_str)
+            delta.removed_symbols |= {(sid, file_path_str) for sid in old_ids}
+            delta.removed_files.append(file_path_str)
             existing_chunks = [chunk for chunk in existing_chunks if chunk.file_path != file_path_str]
             continue
 
         source = absolute_path.read_text(encoding="utf-8")
-        extraction = _extract_file(file_path_str, source, incremental_adapters)
+        extraction = _extract_file(file_path_str, source, adapters)
         file_chunks, extractor_edges = extraction.chunks, extraction.edges
         if extraction.refs is not None:
             incremental_lang_extractions[file_path_str] = extraction
@@ -1823,24 +1989,15 @@ def _incremental_update_symbols_locked(
         new_ids = {c.symbol_id for c in file_chunks}
         # Symbols that lived in this file but no longer exist (renamed or
         # deleted) — the source of the stale-symbol bug this replaces.
-        removed_symbols |= {(sid, file_path_str) for sid in old_ids - new_ids}
+        delta.removed_symbols |= {(sid, file_path_str) for sid in old_ids - new_ids}
         for chunk in file_chunks:
-            modified_symbol_ids.add(chunk.symbol_id)
-            new_chunks.append(chunk)
+            delta.modified_symbol_ids.add(chunk.symbol_id)
+            delta.new_chunks.append(chunk)
         incremental_sql_edges.extend(extractor_edges)
 
         existing_chunks = [chunk for chunk in existing_chunks if chunk.file_path != file_path_str]
 
-    removed_ids = {sid for sid, _ in removed_symbols}
-    all_chunks = existing_chunks + new_chunks
-    # Drop every edge touching a removed symbol; recompute outgoing edges of
-    # modified symbols below. Edges INTO modified symbols survive (their
-    # callers didn't change).
-    gone_sources = modified_symbol_ids | removed_ids
-    existing_edges = [
-        edge for edge in existing_edges
-        if edge.source_symbol_id not in gone_sources and edge.target_symbol_id not in removed_ids
-    ]
+    all_chunks = existing_chunks + delta.new_chunks
     # Rust/SQL regex resolution sees only non-adapter-language symbols (the
     # whole universe for rust-only repos — unchanged behavior)
     _lang_files = {c.file_path for c in all_chunks if c.language not in ("rust", "sql")}
@@ -1849,7 +2006,7 @@ def _incremental_update_symbols_locked(
     path_index = _build_path_index(legacy_all)
 
     new_edges: list[GraphEdge] = []
-    for chunk in new_chunks:
+    for chunk in delta.new_chunks:
         if _should_skip_edge_extraction(chunk):
             continue
         if chunk.file_path in incremental_lang_extractions:
@@ -1865,15 +2022,68 @@ def _incremental_update_symbols_locked(
             for sid, modes in uses_with_modes
         )
     new_edges.extend(_language_edges(incremental_lang_extractions, all_chunks))
-    from app.rag.languages import http_links
-
-    new_edges.extend(http_links.incremental_edges(target_path, all_chunks, modified_symbol_ids, incremental_adapters))
     # Phantom-target guard for SQL extractor edges only — an edge to a
     # non-existent sql::column::t::c would become a bare graph node. Rust
     # call edges to unresolved callees are legitimate scaffolding and keep
     # their bare targets.
+    http = list(http_edges(all_chunks, delta.modified_symbol_ids))
     all_known_ids = {c.symbol_id for c in all_chunks}
-    new_edges.extend(e for e in incremental_sql_edges if e.target_symbol_id in all_known_ids)
+    sql_edges = [e for e in incremental_sql_edges if e.target_symbol_id in all_known_ids]
+    delta.new_edges = new_edges + http + sql_edges
+    delta.existing_chunks = existing_chunks
+    delta.all_chunks = all_chunks
+    return delta
+
+
+def _resolve_incremental_repo(repository_path: str | None, repo: str | None):
+    """(RepoConfig, path) the multi-repo incremental pass applies to."""
+    from app.core.repos import get_repo
+
+    if repo:
+        cfg = get_repo(repo)
+        return cfg, resolve_repository_path(cfg.path)
+    if repository_path:
+        target = resolve_repository_path(repository_path)
+        for cfg, path in _resolve_repo_paths():
+            if path == target:
+                return cfg, path
+        raise IndexingSecurityError("repository_path is not one of the configured CODEGRAPH_REPOS")
+    raise ValueError("multi-repo incremental update needs `repo` (which repository the paths belong to)")
+
+
+def _incremental_update_symbols_locked(
+    modified_files: list[str],
+    repository_path: str | None = None,
+    repo: str | None = None,
+) -> IndexingResult:
+    from app.core.repos import is_multi_repo
+
+    if is_multi_repo():
+        return _incremental_update_multi_locked(modified_files, repository_path, repo)
+    target_path = resolve_repository_path(repository_path)
+    snapshot = index_metadata_store.load_snapshot()
+    if snapshot is None:
+        # The caller holds _REBUILD_MUTEX — index_rust_repository would try to
+        # re-acquire the same non-reentrant lock and raise a bogus
+        # RebuildInProgressError, so the nightly never re-indexed a fresh store.
+        return _index_rust_repository_locked(repository_path)
+
+    from app.rag.languages import enabled_adapters, http_links
+
+    incremental_adapters = enabled_adapters(target_path)
+    delta = _compute_incremental(
+        target_path, snapshot.chunks, modified_files, incremental_adapters,
+        lambda all_chunks, sources: http_links.incremental_edges(target_path, all_chunks, sources, incremental_adapters),
+    )
+    new_chunks = delta.new_chunks
+    new_edges = delta.new_edges
+    removed_symbols = delta.removed_symbols
+    removed_files = delta.removed_files
+    modified_symbol_ids = delta.modified_symbol_ids
+    existing_chunks = delta.existing_chunks
+    all_chunks = delta.all_chunks
+    removed_ids = delta.removed_ids
+    gone_sources = delta.gone_sources
 
     removed_edge_keys = [
         (e.source_symbol_id, e.target_symbol_id)
@@ -1883,13 +2093,58 @@ def _incremental_update_symbols_locked(
 
     head_commit = _git_head_commit(target_path)
 
+    def _sync_obs() -> None:
+        from app.rag.ingestion import observation_store
+        observation_store.sync_observations(
+            # all_chunks, not snapshot.chunks — the snapshot predates this
+            # sync, so changed files were scanned against stale line ranges.
+            target_path, all_chunks, files=[str(p) for p in modified_files]
+        )
+
+    return _apply_incremental(
+        new_chunks=new_chunks,
+        new_edges=new_edges,
+        removed_symbols=removed_symbols,
+        removed_edge_keys=removed_edge_keys,
+        removed_ids=removed_ids,
+        removed_observation_files=removed_files,
+        sync_observations=_sync_obs,
+        commit_kwargs={"last_indexed_commit": head_commit},
+        all_chunks=all_chunks,
+        existing_chunks=existing_chunks,
+        modified_symbol_ids=modified_symbol_ids,
+        modified_files_count=len(modified_files),
+        files_indexed=len({c.file_path for c in all_chunks}),
+        repository_path=str(target_path),
+    )
+
+
+def _apply_incremental(
+    *,
+    new_chunks: list[CodeChunk],
+    new_edges: list[GraphEdge],
+    removed_symbols: set[tuple[str, str]],
+    removed_edge_keys: list[tuple[str, str]],
+    removed_ids: set[str],
+    removed_observation_files: list[str],
+    sync_observations,
+    commit_kwargs: dict,
+    all_chunks: list[CodeChunk],
+    existing_chunks: list[CodeChunk],
+    modified_symbol_ids: set[str],
+    modified_files_count: int,
+    files_indexed: int,
+    repository_path: str,
+) -> IndexingResult:
+    """Persist an incremental delta (stored ids) to snapshot, graph, Weaviate,
+    observations and the build registry."""
     index_metadata_store.update_incremental(
         modified_chunks=new_chunks,
         removed_symbols=sorted(removed_symbols),
         modified_edges=new_edges,
         removed_edge_keys=removed_edge_keys,
-        last_indexed_commit=head_commit,
         symbol_set_hash=compute_symbol_set_hash(all_chunks),
+        **commit_kwargs,
     )
 
     # Delete symbols that vanished from source — upsert-only updates left
@@ -1897,7 +2152,7 @@ def _incremental_update_symbols_locked(
     if removed_ids:
         graph_index.remove_symbols(sorted(removed_ids))
         semantic_index.delete_chunks(sorted(removed_ids))
-    for gone_file in removed_files:
+    for gone_file in removed_observation_files:
         try:
             from app.rag.ingestion import observation_store as _obs
             _obs.replace_file_observations(gone_file, [])
@@ -1906,18 +2161,13 @@ def _incremental_update_symbols_locked(
 
     # Metal-detector pass for the changed files only.
     try:
-        from app.rag.ingestion import observation_store
-        observation_store.sync_observations(
-            # all_chunks, not snapshot.chunks — the snapshot predates this
-            # sync, so changed files were scanned against stale line ranges.
-            target_path, all_chunks, files=[str(p) for p in modified_files]
-        )
+        sync_observations()
     except Exception:
         logger.warning("Observation sync failed (incremental)", exc_info=True)
 
     for i in range(0, len(new_chunks), 64):
         semantic_index.upsert_chunks(new_chunks[i:i + 64])
-        
+
     calls_by_source: dict[str, list[str]] = {}
     uses_with_modes_by_source: dict[str, list[tuple[str, list[str]]]] = {}
     for edge in new_edges:
@@ -1948,12 +2198,15 @@ def _incremental_update_symbols_locked(
     try:
         from app.rag.reinforcement import build_registry
         parent = build_registry.get_active_build()
+        metadata = {"modified_files": modified_files_count, "symbols_updated": len(new_chunks)}
+        if "repo_commits" in commit_kwargs:
+            metadata["repos"] = sorted(commit_kwargs["repo_commits"])
         build_id = build_registry.register_build(
             build_type="incremental",
             parent_build_id=parent["build_id"] if parent else None,
             weaviate_collection=getattr(semantic_index, "get_active_collection_name", lambda: None)(),
             neo4j_gen=None,
-            metadata={"modified_files": len(modified_files), "symbols_updated": len(new_chunks)},
+            metadata=metadata,
         )
     except Exception:
         logger.warning("Failed to register incremental build", exc_info=True)
@@ -1976,6 +2229,95 @@ def _incremental_update_symbols_locked(
         semantic_status="incremental",
         graph_nodes=graph_stats["graph_nodes"],
         graph_edges=graph_stats["graph_edges"],
-        files_indexed=len({c.file_path for c in all_chunks}),
+        files_indexed=files_indexed,
+        repository_path=repository_path,
+    )
+
+
+def _incremental_update_multi_locked(
+    modified_files: list[str],
+    repository_path: str | None,
+    repo: str | None,
+) -> IndexingResult:
+    """One repo's incremental pass with several repos configured: the repo's
+    chunks are re-extracted in its LOCAL id space (exactly the single-repo
+    algorithm), the delta is repo-prefixed, HTTP links are re-linked across
+    every repo, and only that repo's commit pointer moves."""
+    from app.core.repos import (
+        chunk_repo,
+        configured_repos,
+        file_key,
+        localize_chunk,
+        qualify,
+        qualify_chunk,
+        qualify_edge,
+    )
+    from app.rag.languages import enabled_adapters, http_links
+
+    cfg, target_path = _resolve_incremental_repo(repository_path, repo)
+    snapshot = index_metadata_store.load_snapshot()
+    if snapshot is None:
+        return _index_rust_repository_locked(None)
+    name = cfg.name
+    repo_local = [localize_chunk(c) for c in snapshot.chunks if chunk_repo(c) == name]
+    others = [c for c in snapshot.chunks if chunk_repo(c) != name]
+    adapters = enabled_adapters(target_path, cfg.languages)
+
+    def _http_edges(all_local: list[CodeChunk], modified_local: set[str]) -> list[GraphEdge]:
+        parts = []
+        for other in configured_repos():
+            if other.name == name:
+                parts.append((name, target_path, all_local, adapters))
+                continue
+            try:
+                other_path = resolve_repository_path(other.path)
+            except IndexingSecurityError:
+                continue
+            other_local = [localize_chunk(c) for c in others if chunk_repo(c) == other.name]
+            parts.append((other.name, other_path, other_local, enabled_adapters(other_path, other.languages)))
+        return http_links.incremental_edges_across(parts, {qualify(name, s) for s in modified_local})
+
+    delta = _compute_incremental(target_path, repo_local, modified_files, adapters, _http_edges)
+    http_edges = [e for e in delta.new_edges if "//" in e.source_symbol_id]
+    local_edges = [e for e in delta.new_edges if "//" not in e.source_symbol_id]
+
+    new_chunks = [qualify_chunk(c, name) for c in delta.new_chunks]
+    new_edges = [qualify_edge(e, name) for e in local_edges] + http_edges
+    removed_symbols = {(qualify(name, sid), fp) for sid, fp in delta.removed_symbols}
+    removed_ids = {sid for sid, _ in removed_symbols}
+    gone_sources = {qualify(name, sid) for sid in delta.gone_sources}
+    removed_edge_keys = [
+        (e.source_symbol_id, e.target_symbol_id)
+        for e in snapshot.graph_edges
+        if e.source_symbol_id in gone_sources or e.target_symbol_id in removed_ids
+    ]
+    all_chunks = others + [qualify_chunk(c, name) for c in delta.all_chunks]
+    existing_chunks = others + [qualify_chunk(c, name) for c in delta.existing_chunks]
+    head_commit = _git_head_commit(target_path)
+    commit_kwargs: dict = {"repo_commits": {name: head_commit}}
+    if name == configured_repos()[0].name:
+        commit_kwargs["last_indexed_commit"] = head_commit  # legacy mirror of the first repo
+
+    def _sync_obs() -> None:
+        from app.rag.ingestion import observation_store
+        observation_store.sync_observations(
+            target_path, [qualify_chunk(c, name) for c in delta.all_chunks],
+            files=[str(p) for p in modified_files], key_prefix=file_key(name, ""),
+        )
+
+    return _apply_incremental(
+        new_chunks=new_chunks,
+        new_edges=new_edges,
+        removed_symbols=removed_symbols,
+        removed_edge_keys=removed_edge_keys,
+        removed_ids=removed_ids,
+        removed_observation_files=[file_key(name, f) for f in delta.removed_files],
+        sync_observations=_sync_obs,
+        commit_kwargs=commit_kwargs,
+        all_chunks=all_chunks,
+        existing_chunks=existing_chunks,
+        modified_symbol_ids={qualify(name, s) for s in delta.modified_symbol_ids},
+        modified_files_count=len(modified_files),
+        files_indexed=len({(chunk_repo(c), c.file_path) for c in all_chunks}),
         repository_path=str(target_path),
     )

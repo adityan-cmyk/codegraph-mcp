@@ -27,7 +27,15 @@ x-backend-environment: &backend-environment
   NEO4J_USERNAME: neo4j
   NEO4J_PASSWORD: ${NEO4J_PASSWORD}
   CODEBASE_ROOT_PATH: /repos/codebase
-  INDEXING_ALLOWED_ROOTS: '["/repos/codebase"]'
+  # Multi-repo (docs/operations.md "Multiple repositories"): CODEGRAPH_REPOS
+  # is a JSON list of {"name","path","branch","languages","scip_dir"} with
+  # container paths — /repos/codebase (CODEBASE_REPO_PATH) and/or
+  # /repos/all/<dir> (subdirectories of CODEBASE_REPOS_DIR). Unset = the one
+  # repo at /repos/codebase named CODEGRAPH_REPO_NAME, exactly as before.
+  CODEGRAPH_REPOS: '${CODEGRAPH_REPOS:-}'
+  CODEGRAPH_REPO_NAME: "${CODEGRAPH_REPO_NAME:-default}"
+  CODEBASE_GIT_BRANCH: "${CODEBASE_GIT_BRANCH:-master}"
+  INDEXING_ALLOWED_ROOTS: '["/repos/codebase","/repos/all"]'
   INDEX_ON_STARTUP: "false"
   TRUSTED_HOSTS: ${TRUSTED_HOSTS}
   # Peers allowed to assert X-Forwarded-For (the Funnel hop). Set to this
@@ -205,6 +213,11 @@ services:
       - .env
     volumes:
       - ${CODEBASE_REPO_PATH}:/repos/codebase:ro
+      # Multi-repo: a host directory holding one checkout per repo, read-only
+      # at /repos/all (CODEGRAPH_REPOS paths /repos/all/<dir>). Unset, it
+      # falls back to CODEBASE_REPO_PATH — a harmless second read-only view
+      # of the single repo, nothing references it.
+      - ${CODEBASE_REPOS_DIR:-${CODEBASE_REPO_PATH}}:/repos/all:ro
       - ./scip-data:/scip-data:ro
       - ./logs:/app/logs
       - ./backups:/backups:ro
@@ -260,6 +273,11 @@ services:
       - .env
     volumes:
       - ${CODEBASE_REPO_PATH}:/repos/codebase:ro
+      # Multi-repo: a host directory holding one checkout per repo, read-only
+      # at /repos/all (CODEGRAPH_REPOS paths /repos/all/<dir>). Unset, it
+      # falls back to CODEBASE_REPO_PATH — a harmless second read-only view
+      # of the single repo, nothing references it.
+      - ${CODEBASE_REPOS_DIR:-${CODEBASE_REPO_PATH}}:/repos/all:ro
       - ./scip-data:/scip-data:ro
       - ./logs:/app/logs
     environment:

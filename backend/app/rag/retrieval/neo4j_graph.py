@@ -38,6 +38,10 @@ class Neo4jGraphIndex:
             session.run(
                 "CREATE INDEX IF NOT EXISTS FOR (s:Symbol) ON (s.is_test)"
             )
+            # multi-repo: every indexed symbol carries its repository
+            session.run(
+                "CREATE INDEX IF NOT EXISTS FOR (s:Symbol) ON (s.repo)"
+            )
 
     def reset(self) -> None:
         from app.core.test_guard import refuse_reset_under_pytest
@@ -131,7 +135,8 @@ class Neo4jGraphIndex:
                         s.end_line = $end_line,
                         s.module = $module,
                         s.is_test = $is_test,
-                        s.visibility = $visibility
+                        s.visibility = $visibility,
+                        s.repo = $repo
                     """,
                     symbol_id=symbol_id,
                     gen=gen,
@@ -142,6 +147,7 @@ class Neo4jGraphIndex:
                     module=metadata.get("module", ""),
                     is_test=metadata.get("is_test", False),
                     visibility=metadata.get("visibility", "private"),
+                    repo=metadata.get("repo") or _default_repo(),
                 )
             else:
                 tx.run(
@@ -327,13 +333,14 @@ class Neo4jGraphIndex:
             )
             return result.single()["count"] > 0
 
-    def search_symbols(self, query: str, limit: int = 20) -> list[dict[str, object]]:
+    def search_symbols(self, query: str, limit: int = 20, repo_prefix: str | None = None) -> list[dict[str, object]]:
         with self._get_driver().session() as session:
             result = session.run(
                 """
                 MATCH (s:Symbol {gen: $gen})
-                WHERE toLower(s.id) CONTAINS toLower($search_term)
-                   OR toLower(replace(s.id, '_', '')) CONTAINS toLower(replace($search_term, '_', ''))
+                WHERE ($repo_prefix IS NULL OR s.id STARTS WITH $repo_prefix)
+                  AND (toLower(s.id) CONTAINS toLower($search_term)
+                   OR toLower(replace(s.id, '_', '')) CONTAINS toLower(replace($search_term, '_', '')))
                 RETURN s.id AS symbol_id,
                        [(s)-[r:CALLS]->() | r][0..1] AS has_calls,
                        [(s)-[r:USES]->() | r][0..1] AS has_uses,
@@ -344,6 +351,7 @@ class Neo4jGraphIndex:
                 search_term=query,
                 gen=self._gen,
                 max_results=limit,
+                repo_prefix=repo_prefix or None,
             )
             results: list[dict[str, object]] = []
             for record in result:
@@ -502,3 +510,13 @@ class Neo4jGraphIndex:
         driver, self._driver = self._driver, None
         if driver is not None:
             driver.close()
+
+
+def _default_repo() -> str:
+    """Repo name for nodes whose metadata has none (single-repo mode)."""
+    try:
+        from app.core.repos import default_repo_name
+
+        return default_repo_name()
+    except Exception:
+        return "default"

@@ -114,6 +114,19 @@ def _filter_noise(results: list) -> list:
     return [r for r in results if not _is_noise_symbol(r["symbol_id"] if isinstance(r, dict) else r)]
 
 
+def _repo_filter(repo: str | None) -> tuple[str | None, dict | None]:
+    """Validate a tool's optional `repo` argument -> (repo name or None,
+    error payload or None). Unknown names are an error listing the
+    configured repos; in single-repo mode only the implicit repo's name (or
+    nothing) is accepted and never narrows anything."""
+    from app.core.repos import UnknownRepoError, repo_error, resolve_repo_arg
+
+    try:
+        return resolve_repo_arg(repo), None
+    except UnknownRepoError as exc:
+        return None, repo_error(exc)
+
+
 def _iter_snapshot_chunks():
     from app.core.index_store import index_metadata_store
 
@@ -125,14 +138,20 @@ _FRESHNESS_CACHE: tuple[float, dict | None] = (0.0, None)
 _FRESHNESS_TTL = 300  # seconds
 
 
-def _stale_index_warning() -> dict | None:
+def _stale_index_warning(repo: str | None = None) -> dict | None:
     """Warn when the index is behind repo HEAD — results may be partial.
 
     Cached for 5 minutes so tool calls don't run git or load the snapshot
-    on every request.
+    on every request. Multi-repo: per-repo commits; `repo` checks one
+    repository, None checks them all (the warning lists the stale ones).
     """
     global _FRESHNESS_CACHE
     import time as _t
+
+    from app.core.repos import is_multi_repo
+
+    if is_multi_repo():
+        return _stale_repos_warning(repo)
 
     now = _t.time()
     if now - _FRESHNESS_CACHE[0] > _FRESHNESS_TTL:
@@ -158,8 +177,53 @@ def _stale_index_warning() -> dict | None:
     return _FRESHNESS_CACHE[1]
 
 
-def _attach_stale_warning(result: dict) -> dict:
-    warning = _stale_index_warning()
+_REPO_FRESHNESS_CACHE: dict[str, tuple[float, dict | None]] = {}
+
+
+def _repo_freshness(name: str) -> dict | None:
+    """{'last_indexed_commit', 'current_head'} when repo `name` is behind HEAD."""
+    import time as _t
+
+    now = _t.time()
+    cached = _REPO_FRESHNESS_CACHE.get(name)
+    if cached is not None and now - cached[0] <= _FRESHNESS_TTL:
+        return cached[1]
+    stale = None
+    try:
+        from app.rag.ingestion.git_ingestor import get_current_head, get_last_indexed_commit
+
+        head = get_current_head(repo=name)
+        last = get_last_indexed_commit(name)
+        if head and last and head != last:
+            stale = {"last_indexed_commit": last[:12], "current_head": head[:12]}
+    except Exception:
+        logger.debug("Freshness check failed for repo %s", name, exc_info=True)
+    _REPO_FRESHNESS_CACHE[name] = (now, stale)
+    return stale
+
+
+def _stale_repos_warning(repo: str | None) -> dict | None:
+    from app.core.repos import configured_repos
+
+    names = [repo] if repo else [r.name for r in configured_repos()]
+    stale = {n: info for n in names if (info := _repo_freshness(n))}
+    if not stale:
+        return None
+    warning: dict[str, object] = {
+        "index_stale": True,
+        "repos": stale,
+        "message": (
+            f"Index is behind HEAD for repo(s) {', '.join(sorted(stale))} — results may miss recently "
+            "changed or added symbols. Refresh with POST /api/index/ingest?repo=<name>."
+        ),
+    }
+    if repo and repo in stale:
+        warning.update(stale[repo])
+    return warning
+
+
+def _attach_stale_warning(result: dict, repo: str | None = None) -> dict:
+    warning = _stale_index_warning(repo) if repo else _stale_index_warning()
     if warning:
         result["index_warning"] = warning
     return result

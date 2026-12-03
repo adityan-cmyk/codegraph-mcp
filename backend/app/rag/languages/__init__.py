@@ -140,8 +140,10 @@ def _detect_cached(root: Path | str) -> list[str]:
     return langs
 
 
-def configured_languages(repository_path: Path | str | None = None) -> list[str]:
-    raw = getattr(_settings(), "codegraph_languages", "rust")
+def configured_languages(repository_path: Path | str | None = None, languages: str | None = None) -> list[str]:
+    """`languages` overrides CODEGRAPH_LANGUAGES (a CODEGRAPH_REPOS entry's
+    own "languages"); None = the global setting."""
+    raw = languages if languages else getattr(_settings(), "codegraph_languages", "rust")
     langs = parse_language_list(raw)
     if langs == ["auto"]:
         root = repository_path or getattr(_settings(), "codebase_root_path", None)
@@ -151,10 +153,10 @@ def configured_languages(repository_path: Path | str | None = None) -> list[str]
     return langs
 
 
-def source_path_filter(repository_path: Path | str | None = None):
+def source_path_filter(repository_path: Path | str | None = None, languages: str | None = None):
     """Predicate: is this repo-relative path a source file of an enabled
     language? (git incremental sync / churn — no tree-sitter needed)."""
-    adapters = [get_adapter(lang) for lang in configured_languages(repository_path)]
+    adapters = [get_adapter(lang) for lang in configured_languages(repository_path, languages)]
     if [a.name for a in adapters] == ["rust"]:
         return lambda path: path.endswith(".rs")
     return lambda path: any(a.handles(path) for a in adapters)
@@ -170,8 +172,8 @@ def check_dependencies(languages: list[str]) -> None:
             ensure_available(lang)
 
 
-def enabled_adapters(repository_path: Path | str | None = None) -> list[LanguageAdapter]:
-    langs = configured_languages(repository_path)
+def enabled_adapters(repository_path: Path | str | None = None, languages: str | None = None) -> list[LanguageAdapter]:
+    langs = configured_languages(repository_path, languages)
     check_dependencies(langs)
     return [get_adapter(lang) for lang in langs]
 
@@ -195,10 +197,17 @@ def active_languages() -> list[str]:
     'auto' reads the languages present in the indexed snapshot."""
     global _ACTIVE_CACHE
     raw = getattr(_settings(), "codegraph_languages", "rust")
-    try:
-        langs = parse_language_list(raw)
-    except UnknownLanguageError:
-        return ["rust"]
+    multi = _multi_repo_languages(raw)
+    if multi is not None:
+        if "auto" not in multi:
+            return multi
+        raw = f"{raw}|{','.join(multi)}"
+        langs = ["auto"]
+    else:
+        try:
+            langs = parse_language_list(raw)
+        except UnknownLanguageError:
+            return ["rust"]
     if langs != ["auto"]:
         return langs
     now = time.monotonic()
@@ -217,6 +226,31 @@ def active_languages() -> list[str]:
     result = [lang for lang in SUPPORTED_LANGUAGES if lang in found] or ["rust"]
     _ACTIVE_CACHE = (now, raw, result)
     return result
+
+
+def _multi_repo_languages(global_raw: str) -> list[str] | None:
+    """Union of the per-repo language lists with several repos (None in
+    single-repo mode); contains 'auto' when any repo detects its languages."""
+    try:
+        from app.core.repos import configured_repos
+
+        repos = configured_repos()
+    except Exception:
+        return None
+    if len(repos) < 2:
+        return None
+    out: list[str] = []
+    for repo in repos:
+        try:
+            langs = parse_language_list(repo.languages or global_raw)
+        except UnknownLanguageError:
+            langs = ["rust"]
+        for lang in langs:
+            if lang not in out:
+                out.append(lang)
+    if "auto" in out:
+        return ["auto"]
+    return [lang for lang in SUPPORTED_LANGUAGES if lang in out]
 
 
 def reset_caches() -> None:
@@ -238,7 +272,11 @@ def scip_languages() -> list[str]:
     return [lang for lang in parse_language_list(raw) if lang != "auto"]
 
 
-def scip_index_path_for(language: str) -> str:
+def scip_index_path_for(language: str, index_dir: str | None = None) -> str:
+    """index_dir: a CODEGRAPH_REPOS entry's scip_dir (multi-repo) — then only
+    <index_dir>/index-<lang>.scip is used (no legacy SCIP_INDEX_PATH)."""
+    if index_dir:
+        return os.path.join(index_dir, f"index-{language}.scip")
     s = _settings()
     index_dir = getattr(s, "scip_index_dir", "") or ""
     if language == "rust":

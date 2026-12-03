@@ -62,7 +62,9 @@ def _ensure_schema():
 
 
 def replace_file_observations(file_path: str, observations: list[Observation]) -> None:
-    """Idempotent per-file sync: wipe the file's rows, insert fresh."""
+    """Idempotent per-file sync: wipe the file's rows, insert fresh.
+    file_path is the stored key — repo-qualified ("<repo>//<path>") with
+    several repos (same relative path in two repos must not collide)."""
     _ensure_schema()
     with _connect() as conn:
         with conn.cursor() as cur:
@@ -73,7 +75,7 @@ def replace_file_observations(file_path: str, observations: list[Observation]) -
                 VALUES (%s, %s, %s, %s, %s)
                 """,
                 [
-                    (o.file_path, o.line, o.kind, encrypt(o.detail, "code_observations.detail"), o.symbol_id)
+                    (file_path, o.line, o.kind, encrypt(o.detail, "code_observations.detail"), o.symbol_id)
                     for o in observations
                 ],
             )
@@ -123,9 +125,11 @@ def _extract_for_language(source: str, rel: str, chunks: list[CodeChunk]) -> lis
 
 
 def sync_observations(repository_path, chunks: list[CodeChunk], files: list[str] | None = None,
-                      max_workers: int = 8) -> dict[str, int]:
+                      max_workers: int = 8, key_prefix: str = "") -> dict[str, int]:
     """Extract + persist observations for the given files (default: all files
-    present in the chunk snapshot). Safe to re-run — per-file replace."""
+    present in the chunk snapshot). Safe to re-run — per-file replace.
+    key_prefix ("<repo>//" with several repos) qualifies the stored file key;
+    chunks then carry repo-prefixed symbol ids, so observations do too."""
     from pathlib import Path
 
     root = Path(repository_path)
@@ -144,7 +148,7 @@ def sync_observations(repository_path, chunks: list[CodeChunk], files: list[str]
             return 0
         file_chunks = by_file.get(rel, [])
         obs = _extract_for_language(source, rel, file_chunks)
-        replace_file_observations(rel, obs)
+        replace_file_observations(key_prefix + rel, obs)
         return len(obs)
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:

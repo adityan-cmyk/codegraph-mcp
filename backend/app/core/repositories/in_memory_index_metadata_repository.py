@@ -130,6 +130,7 @@ class InMemoryIndexMetadataRepository(IndexMetadataRepository):
         removed_edge_keys: list[tuple[str, str]],
         last_indexed_commit: str = "",
         symbol_set_hash: str = "",
+        repo_commits: dict[str, str] | None = None,
     ) -> None:
         with self._lock:
             if self._snapshot is None:
@@ -181,12 +182,25 @@ class InMemoryIndexMetadataRepository(IndexMetadataRepository):
                         "created_at": datetime.now(UTC),
                     }
                 )
+            if repo_commits:
+                merged = dict(self._snapshot.repo_commits)
+                merged.update({k: v for k, v in repo_commits.items() if v})
+                self._snapshot = self._snapshot.model_copy(update={"repo_commits": merged})
 
     def update_last_indexed_commit(self, commit: str) -> None:
         with self._lock:
             if self._snapshot is None:
                 return
             self._snapshot = self._snapshot.model_copy(update={"last_indexed_commit": commit})
+
+    def update_repo_commit(self, repo: str, commit: str, *, mirror_legacy: bool = False) -> None:
+        with self._lock:
+            if self._snapshot is None:
+                return
+            update: dict = {"repo_commits": {**self._snapshot.repo_commits, repo: commit}}
+            if mirror_legacy:
+                update["last_indexed_commit"] = commit
+            self._snapshot = self._snapshot.model_copy(update=update)
 
     def get_meta(self, key: str) -> str | None:
         with self._lock:

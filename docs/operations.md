@@ -4,7 +4,7 @@ Runbooks, internals, and day-to-day operation of the codegraph-mcp stack.
 
 ## Contents
 - [Reinforcement learning system](#reinforcement-learning-system) — feedback loop, decision-model gate, builds
-- [Codebase indexing](#codebase-indexing) — pipeline, SCIP refinement, edge provenance, incremental ingest
+- [Codebase indexing](#codebase-indexing) — pipeline, SCIP refinement, edge provenance, incremental ingest, [multiple repositories](#multiple-repositories)
 - [Indexer process](#indexer-process-indexer_mode) — external index writer, job queue, active-build pointer, eval gate
 - [API endpoints](#api-endpoints)
 - [Data safety & recovery](#data-safety--recovery)
@@ -343,6 +343,91 @@ curl -X POST http://localhost:8000/api/index/semantic/rebuild
 ---
 
 
+### Multiple repositories
+
+One server can index several repositories into **one** graph generation,
+Weaviate collection and snapshot — e.g. a frontend and a backend repo, so a
+React `fetch` links to the FastAPI route it calls.
+
+```bash
+# .env — container paths: /repos/codebase is CODEBASE_REPO_PATH, /repos/all/<dir>
+# is a subdirectory of CODEBASE_REPOS_DIR (both mounted read-only by compose)
+CODEBASE_REPOS_DIR=/srv/checkouts
+CODEGRAPH_REPOS='[{"name":"core","path":"/repos/codebase","branch":"master"},
+  {"name":"api","path":"/repos/all/api","branch":"main","languages":"python","scip_dir":"/scip-data/api"},
+  {"name":"web","path":"/repos/all/web","languages":"typescript"}]'
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | `[A-Za-z0-9][A-Za-z0-9_.-]*`, unique — the id prefix and the `repo` filter value |
+| `path` | yes | Checkout inside the container; must lie within `INDEXING_ALLOWED_ROOTS` (compose: `/repos/codebase`, `/repos/all`) |
+| `branch` | no (`main`) | Branch `scripts/nightly-sync.sh` pulls |
+| `languages` | no | Like `CODEGRAPH_LANGUAGES` (`rust,python`, `auto`); unset = `CODEGRAPH_LANGUAGES` |
+| `scip_dir` | no | Directory with `index-<lang>.scip` for this repo (`CODEGRAPH_SCIP_LANGUAGES` picks the languages); without it the repo keeps extractor edges |
+
+`CODEGRAPH_REPOS` unset = one implicit repo named `CODEGRAPH_REPO_NAME`
+(default `default`) at `CODEBASE_ROOT_PATH`: ids, snapshots and tool outputs
+are exactly what they were (pinned by `tests/unit/test_languages_rust_regression.py`
+and `test_multi_repo_core.py`).
+
+**Identity.** With more than one repo every symbol id is
+`<repo>//<existing id>` — `web//src/components/Button::Button`,
+`api//app.api.users::get_user`, `core//crates::billing::settle::process_payment`.
+`//` never occurs in an existing id (Rust `::`, dotted Python/Java modules,
+single-`/` TypeScript paths, `sql::…`), repo names cannot contain `:` or `/`,
+and the prefix sits before the first `::` — short names (last `::` segment)
+and module grouping are unchanged. File paths stay repo-relative; every chunk,
+edge and node carries `repo` (Postgres `index_code_chunks.repo` /
+`index_graph_edges.repo` columns, Neo4j `Symbol.repo` property + index,
+Weaviate `repo` property used as a filter). Observations are keyed
+`<repo>//<path>`.
+
+**Indexing.** A full build extracts each repo in its own id space (same
+extractors, same resolution — a call never resolves into another repo), then
+prefixes the ids. Edges cross repos **only** through HTTP route links: every
+repo's HTTP clients are matched against every repo's route handlers
+(`CODEGRAPH_HTTP_LINKS`), so `find_route_consumers`, `get_blast_radius` and
+`traverse_graph` follow a frontend call into the backend repo. An explicit
+`repository_path` on `POST /api/index/repository` must be one of the
+configured repos (a build always indexes all of them).
+
+**Incremental sync** runs per repo against that repo's own last indexed
+commit, stored in the snapshot's `repo_commits` (`index_snapshots.repo_commits`,
+JSON `{repo: sha}`; `last_indexed_commit` mirrors the first repo).
+`POST /api/index/ingest?repo=<name>` syncs one repo (a job argument with
+`INDEXER_MODE=external`); without `repo` every repo is synced in turn.
+`GET /api/index/ingest/status` adds a `repos` map. A repo with no recorded
+commit (newly added to the list) triggers one full build of all repos.
+`scripts/nightly-sync.sh` pulls each repo's `branch` and calls the per-repo
+ingest; `scripts/generate-scip.sh` writes one Rust index per repo to
+`scip-data/<scip_dir>/index-rust.scip` (`SCIP_REPO=<name>` for one).
+
+**Tools.** `search`, `search_symbols*`, `semantic_search`, `find_hotspots`,
+`find_dead_code`, `find_cycles` take an optional `repo` filter;
+`get_symbols_in_file` needs `repo` only when the path exists in several repos;
+`analyze_pr_diff` takes `repo` (the PR overlay reads that checkout) and
+otherwise infers it from the diff's paths — an ambiguous diff is an error
+with a hint. `recent_changes_near`, `get_tests_for_symbol` (assertions),
+hotspots and the crate/manifest graph (`get_crate_graph(repo=…)`, default the
+first repo) use the symbol's/chosen repo's checkout and git history.
+`get_index_meta` adds `repos` (per-repo commit, HEAD, `commits_behind`,
+symbols, coverage); the top-level `up_to_date` requires every repo current.
+Results carry an additive `repo` field — only on multi-repo servers.
+
+**Migration** (single repo -> several): ids change, so it is a **full
+re-index** (the first `POST /api/index/repository` or nightly sync after
+setting `CODEGRAPH_REPOS` does it, because no per-repo commits are recorded
+yet). Schema changes are additive (`ADD COLUMN IF NOT EXISTS`, a Neo4j index,
+a Weaviate property) and need no manual step. Feedback-derived state is keyed
+by symbol id: boosts, query patterns and golden-eval pairs recorded under the
+old unprefixed ids stop matching (the eval gate keeps only cases present in
+both builds, so the switching build is gated as SKIP, not refused). To carry
+them over, prefix the ids of the repo that used to be the single one with
+`<name>//` in the feedback tables. The embedding cache keys on the embedded
+text, which includes the id, so the first multi-repo build re-embeds.
+Going back to one repo is again a full re-index.
+
 ## Indexer process (`INDEXER_MODE`)
 
 By default (`INDEXER_MODE=embedded`) the backend process serves REST + MCP
@@ -455,8 +540,8 @@ Migration notes:
 - `GET /api/index/graph/{symbol_id}` — Graph neighborhood
 - `POST /api/index/replay` — Replay indexes from storage
 - `POST /api/index/semantic/rebuild` — Rebuild semantic index only
-- `POST /api/index/ingest` — Incremental git-diff ingest (changed files + dependents)
-- `GET /api/index/ingest/status` — Check last indexed commit vs HEAD
+- `POST /api/index/ingest` — Incremental git-diff ingest (changed files + dependents); `?repo=<name>` syncs one repo of a multi-repo server, otherwise every repo in turn
+- `GET /api/index/ingest/status` — Check last indexed commit vs HEAD (multi-repo: plus a per-repo `repos` map)
 - `GET /api/index/jobs/{job_id}` — Index job status/result (`INDEXER_MODE=external`: `repository`, `replay`, `semantic/rebuild`, `ingest` answer **202** `{job_id, status_url, indexer_alive}` instead of running inline; `POST /api/feedback/build/rollback` answers `{queued: true, job_id}`)
 
 ### Graph (read-only REST)
@@ -546,6 +631,7 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 - Quality gating for AI feedback (score > 0.5 threshold)
 - Hash-pinned dependencies
 - External index writer + active-build pointer + pre-swap eval gate (ADR-006)
+- Several repositories in one index, `<repo>//<id>` namespacing (ADR-007)
 
 ---
 
@@ -557,6 +643,10 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `INDEX_ON_STARTUP` | `false` | Auto-index on container start |
 | `INDEX_REPLAY_ON_STARTUP` | `true` | Replay stored indexes on start |
 | `CODEBASE_ROOT_PATH` | — | Path to Rust repo (inside container) |
+| `CODEGRAPH_REPOS` | *(empty)* | JSON list of repos to index into one graph (see [Multiple repositories](#multiple-repositories)); empty = one implicit repo at `CODEBASE_ROOT_PATH` |
+| `CODEGRAPH_REPO_NAME` | `default` | Name of the implicit repo when `CODEGRAPH_REPOS` is unset (accepted as a `repo` tool argument) |
+| `CODEBASE_GIT_BRANCH` | `master` | Branch of the implicit repo (nightly sync) |
+| `CODEBASE_REPOS_DIR` (compose/scripts) | *(falls back to `CODEBASE_REPO_PATH`)* | Host directory of checkouts, mounted read-only at `/repos/all` |
 | `SEMANTIC_INDEX_BACKEND` | `memory` | `memory` or `weaviate` |
 | `GRAPH_INDEX_BACKEND` | `memory` | `memory` or `neo4j` |
 | `INDEX_METADATA_BACKEND` | `memory` | `memory` or `postgres` |
@@ -681,10 +771,11 @@ Rules live in `monitoring/grafana/provisioning/alerting/rules.yml` (folder `code
 | Eval gate refused a build | `index_eval_gate_refusals_24h` > 0 | warning |
 | Encryption key rotation incomplete for 7d | values under a non-active key id (or plaintext) every hour for 7d | warning |
 | Active encryption key older than max age | key age > `ENCRYPTION_KEY_MAX_AGE_DAYS` (only when set and the key has a `created` date) | warning |
+| Per-user client key expires within 7 days | `client_keys_expiring_7d` > 0 (active keys with `expires_at` in the next 7 days) | warning |
 | Local / off-host backup older than 26h | `time() - backup_last_success_timestamp_seconds{kind}` > 26h | critical |
 | Datastore probe failing | blackbox `probe_success` for postgres, redis, neo4j, weaviate < 1 for 3m (per instance) | critical |
 
-The index, backup and encryption gauges are computed at scrape time by `app/core/ops_gauges.py` (throttled to once per 30s) from shared state — `build_registry` / `index_snapshots` in Postgres, `git rev-list` against the mounted repo, the backup status files, the keyring — so they are correct whichever process did the work (API, external indexer, cron, rotate CLI). `encrypted_values_by_key` is additionally refreshed by the API process in the background every 6h (key-id prefix scan, no decryption). Missing data never fires (`noDataState: OK`): an alert on a signal that was never produced (e.g. off-host backups not configured, encryption passthrough) stays quiet. Per-user key expiry is not alerted: no expiry gauge exists yet.
+The index, backup, encryption and key-expiry gauges are computed at scrape time by `app/core/ops_gauges.py` (throttled to once per 30s) from shared state — `build_registry` / `index_snapshots` in Postgres, `git rev-list` against the mounted repo(s), the backup status files, the keyring, `client_tokens` — so they are correct whichever process did the work (API, external indexer, cron, rotate CLI). `encrypted_values_by_key` is additionally refreshed by the API process in the background every 6h (key-id prefix scan, no decryption). Missing data never fires (`noDataState: OK`): an alert on a signal that was never produced (e.g. off-host backups not configured, encryption passthrough) stays quiet. Per-user key expiry is alerted through `client_keys_expiring_7d` (the same keys the daily expiry mail lists); extend or rotate the key to clear it.
 
 **Notifications**: without a contact point, alerts are visible in Grafana (Alerting → Alert rules) only. Grafana interpolates `${VAR}` in provisioning files, so email reuses the backend's SMTP account: add `GF_SMTP_ENABLED`, `GF_SMTP_HOST` (`host:port`), `GF_SMTP_USER`, `GF_SMTP_PASSWORD`, `GF_SMTP_FROM_ADDRESS` and `GRAFANA_ALERT_EMAILS` to the grafana service environment, set `GRAFANA_ALERT_EMAILS` in `.env`, and copy `monitoring/grafana/provisioning/alerting/contactpoints.yml.example` to `contactpoints.yml` (the exact compose lines are in that file). It ships as an example because an unset address list fails provisioning.
 
@@ -701,7 +792,7 @@ The index, backup and encryption gauges are computed at scrape time by `app/core
 2. Update every client (agents' MCP config, cron scripts reading `.env`, Grafana, CI secrets) to the new token.
 3. Remove the old token: `MCP_AUTH_TOKEN=<new>`, empty `MCP_AUTH_TOKENS`; restart. Check logs for `Auth failed` / `Unauthorized` from stragglers.
 
-**Audit log** (`audit_log` table, `app/core/audit.py`): append-only, hash-chained — `hash = sha256(prev_hash || canonical JSON of id, at, actor, action, target, plaintext details)`, first `prev_hash` is 64 zeros. `details` is encrypted (AAD `audit_log.details`, in the rotation registry); the hash covers the plaintext, so key rotation keeps the chain valid. Appends take `pg_advisory_xact_lock` so API and indexer write one linear chain. Recorded: admin auth failures (at most one entry per IP per 5 min, with the count folded in), key create/revoke/rotate/expiry change, rate-limit changes, cache flush, index job enqueue + outcome (`index_job.<kind>` — rebuild, replay, rollback, rotate_keys, …), embedded-mode rebuild/replay/ingest/rollback requests, direct `rotate` CLI runs, and eval-gate refusals. Plaintext secrets are never recorded. Metric: `audit_events_total{action}` (+ `audit_write_failures_total`; an audit write failure is logged and never blocks the action). Check integrity with `GET /api/admin/audit/verify`.
+**Audit log** (`audit_log` table, `app/core/audit.py`): append-only, hash-chained — `hash = sha256(prev_hash || canonical JSON of id, at, actor, action, target, plaintext details)`, first `prev_hash` is 64 zeros. `details` is encrypted (AAD `audit_log.details`, in the rotation registry); the hash covers the plaintext, so key rotation keeps the chain valid. Appends take `pg_advisory_xact_lock` so API and indexer write one linear chain. Recorded: admin auth failures (at most one entry per IP per 5 min, with the count folded in), key create/revoke/rotate/expiry change, rate-limit changes, cache flush, index job enqueue + outcome (`index_job.<kind>` — rebuild, replay, rollback, rotate_keys, …), embedded-mode rebuild/replay/ingest/rollback requests (with `INDEXER_MODE=external` a REST rollback is recorded once, as its `index_job.enqueue` event with `kind=rollback` and the reason), direct `rotate` CLI runs, and eval-gate refusals. Plaintext secrets are never recorded. Metric: `audit_events_total{action}` (+ `audit_write_failures_total`; an audit write failure is logged and never blocks the action). Check integrity with `GET /api/admin/audit/verify`.
 
 The app has no UPDATE/DELETE path on `audit_log`. Optionally enforce that at the DB level (run as the table owner/superuser, app role = `oncall`):
 

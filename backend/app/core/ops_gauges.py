@@ -1,12 +1,13 @@
 """Scrape-time ops gauges for alerting (index freshness, builds, backups,
-encryption key state).
+encryption key state, per-user key expiry).
 
 ``refresh()`` is called by GET /api/metrics before exposition, throttled to
 once per ``_MIN_INTERVAL_S``. Every source is shared state — Postgres
 (build_registry, index_snapshots), the ``/backups/status`` files written by
 the host backup scripts (``./backups`` is mounted read-only into the API
 container), and the keyring — so the values are right whichever process did
-the work (API, external indexer, a cron script, the rotate CLI). Each source
+the work (API, external indexer, a cron script, the rotate CLI, an admin
+changing a key's expiry). Each source
 is independent and failures are swallowed: a scrape never fails because one
 of them is unavailable; the gauge just keeps its last value.
 
@@ -130,19 +131,44 @@ def _refresh_index() -> None:
             INDEX_EVAL_GATE_REFUSALS_24H.set(row.get("refused_24h") or 0)
 
             cur.execute(
-                "SELECT repository_path, last_indexed_commit FROM index_snapshots "
+                "SELECT repository_path, last_indexed_commit, repo_commits FROM index_snapshots "
                 "WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 1"
             )
             snap = cur.fetchone()
-    commit = (snap or {}).get("last_indexed_commit") or ""
-    if not snap or not snap.get("repository_path") or not _HEX_SHA.fullmatch(commit):
+    from app.core.repos import configured_repos, is_multi_repo
+
+    if is_multi_repo():
+        # several repos (CODEGRAPH_REPOS): sum of each repo's drift against
+        # its own last indexed commit (snapshot repo_commits)
+        import json
+
+        try:
+            commits = json.loads((snap or {}).get("repo_commits") or "{}")
+        except (TypeError, ValueError):
+            commits = {}
+        behind = [_commits_behind(cfg.path, str(commits.get(cfg.name) or "")) for cfg in configured_repos()]
+        known = [n for n in behind if n is not None]
+        if known:
+            INDEX_COMMITS_BEHIND.set(sum(known))
         return
+    commit = (snap or {}).get("last_indexed_commit") or ""
+    if not snap or not snap.get("repository_path"):
+        return
+    n = _commits_behind(snap["repository_path"], commit)
+    if n is not None:
+        INDEX_COMMITS_BEHIND.set(n)
+
+
+def _commits_behind(repo_path: str, commit: str) -> int | None:
+    if not repo_path or not _HEX_SHA.fullmatch(commit or ""):
+        return None
     out = subprocess.run(  # noqa: S603 — shell=False, commit validated as a hex sha
-        ["git", "-C", snap["repository_path"], "rev-list", "--count", f"{commit}..HEAD"],  # noqa: S607
+        ["git", "-C", repo_path, "rev-list", "--count", f"{commit}..HEAD"],  # noqa: S607
         capture_output=True, text=True, timeout=10, check=False,
     )
     if out.returncode == 0 and out.stdout.strip().isdigit():
-        INDEX_COMMITS_BEHIND.set(int(out.stdout.strip()))
+        return int(out.stdout.strip())
+    return None
 
 
 def _run_encryption_report() -> None:
@@ -192,6 +218,15 @@ def _refresh_encryption(now: float) -> None:
         threading.Thread(target=_run_encryption_report, name="enc-report-gauge", daemon=True).start()
 
 
+def _refresh_client_keys() -> None:
+    """client_keys_expiring_7d: active per-user keys expiring within 7 days
+    (the same set the daily expiry mail lists), read from client_tokens."""
+    from app.core.client_tokens import keys_expiring_within
+    from app.core.prom_metrics import CLIENT_KEYS_EXPIRING_7D
+
+    CLIENT_KEYS_EXPIRING_7D.set(len(keys_expiring_within(7)))
+
+
 def refresh(now: float | None = None) -> None:
     """Refresh every ops gauge (throttled; never raises)."""
     global _last_refresh
@@ -206,6 +241,7 @@ def refresh(now: float | None = None) -> None:
             ("backups", _refresh_backups),
             ("index", _refresh_index),
             ("encryption", lambda: _refresh_encryption(now)),
+            ("client_keys", _refresh_client_keys),
         ):
             try:
                 fn()

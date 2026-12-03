@@ -133,3 +133,37 @@ was promoted without checking whether it ranked worse.
   redeployed explicitly (auto-deploy only rolls `backend`).
 - An embedded backend and an indexer never write together: the indexer idles
   while a live embedded heartbeat exists.
+
+# ADR-007: Several Repositories in One Index
+
+## Status
+Accepted (opt-in: `CODEGRAPH_REPOS` unset keeps the single implicit repo)
+
+## Context
+A frontend and its backend live in different repositories; the HTTP links
+(client call -> route handler) that let blast radius cross the process
+boundary only exist when both sides are in one graph. One server per repo
+cannot link them, and two repos commonly share file paths (`src/index.ts`)
+and symbol names.
+
+## Decision
+- `CODEGRAPH_REPOS` (JSON list: name, path, branch, languages, scip_dir)
+  indexes every repo into ONE gen / collection / snapshot. With more than one
+  repo, stored ids are `<repo>//<local id>`: `//` cannot occur in any
+  existing id syntax and names exclude `:` and `/`, so the prefix strips
+  unambiguously and the last-`::` short name is untouched. Single-repo ids
+  are never prefixed.
+- Extraction and name resolution run per repo in its LOCAL id space (the
+  unchanged single-repo code), then ids are prefixed; only HTTP links are
+  computed across repos. Incremental sync re-runs that per-repo pass on one
+  repo's chunks and tracks per-repo commits in `index_snapshots.repo_commits`.
+- `repo` is stored on chunks/edges (Postgres), nodes (Neo4j) and objects
+  (Weaviate). Tool repo filters use the id prefix (valid on any gen) and the
+  Weaviate `repo` property.
+
+## Consequences
+- Switching to or from several repos changes ids: a full re-index, and
+  feedback keyed by old ids stops applying unless remapped.
+- Paths are only unique per repo: path-taking tools need or infer `repo`.
+- Single-repo output is byte-for-byte unchanged (`repo` is not serialized
+  when empty; golden digest test).

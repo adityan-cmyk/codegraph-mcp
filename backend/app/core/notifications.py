@@ -649,17 +649,22 @@ def _recent_commits_section(n: int = 3) -> str:
     """Last few commits at HEAD — what the index currently represents."""
     try:
         import subprocess
-        repo = settings.codebase_root_path
-        if not repo:
+
+        from app.core.repos import configured_repos, is_multi_repo
+
+        targets = ([(r.name, r.path) for r in configured_repos() if r.path] if is_multi_repo()
+                   else [(None, settings.codebase_root_path)] if settings.codebase_root_path else [])
+        rows = ""
+        for name, repo in targets:
+            out = subprocess.run(
+                ["git", "log", "--oneline", f"-{n}"],
+                cwd=repo, capture_output=True, text=True, timeout=15, check=False,
+            )
+            commits = [l.strip() for l in out.stdout.splitlines() if l.strip()]
+            prefix = f"{name}: " if name else ""
+            rows += "".join(f"<div class='commit'>{_e(prefix + c)}</div>" for c in commits)
+        if not rows:
             return ""
-        out = subprocess.run(
-            ["git", "log", "--oneline", f"-{n}"],
-            cwd=repo, capture_output=True, text=True, timeout=15, check=False,
-        )
-        commits = [l.strip() for l in out.stdout.splitlines() if l.strip()]
-        if not commits:
-            return ""
-        rows = "".join(f"<div class='commit'>{_e(c)}</div>" for c in commits)
         return f"<div class='section'>At HEAD (indexed)</div>{rows}"
     except Exception:
         return ""

@@ -101,6 +101,7 @@ OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
                         "has_uses": _BOOL,
                         "has_callers": _BOOL,
                         "has_users": _BOOL,
+                        "repo": {**_STR, "description": "Multi-repo servers only: the symbol's repository"},
                     },
                 },
             },
@@ -130,6 +131,7 @@ OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
                         "file_path": _STR,
                         "content_preview": _STR,
                         "match_type": _STR,
+                        "repo": {**_STR, "description": "Multi-repo servers only: the symbol's repository"},
                     },
                 },
             },
@@ -186,6 +188,9 @@ OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "embedding_dimensions": _INT,
             "coverage": {"type": ["object", "null"]},
             "features": _STR_LIST,
+            "repos": {**_OBJ, "description": "Multi-repo servers only: {repo: {path, branch, last_indexed_commit, "
+                                             "current_head, commits_behind, commit_matches_head, symbols, "
+                                             "files_indexed, coverage}}"},
             **_COMMON,
         },
     },

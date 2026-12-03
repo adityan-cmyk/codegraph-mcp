@@ -57,6 +57,7 @@ Other id rules:
 - Java overloads share one id and merge into one graph node.
 - A TypeScript `export default function () {}` with no name gets the id `…::default`.
 - Files with no definitions (scripts, `main.tsx`) get a `…::module` chunk, the same fallback Rust uses.
+- With several repositories (`CODEGRAPH_REPOS`, see [operations.md](operations.md#multiple-repositories)) every id gets a `<repo>//` prefix in front of the module part (`web//src/components/Button::Button`); short names and the `::` rules above are unchanged. Each repo can set its own `languages` and `scip_dir` (`<scip_dir>/index-<lang>.scip`), and HTTP links connect clients and route handlers across repos.
 - Every chunk, and every Weaviate document built from it, carries `language=<name>`. The graph metadata for non-Rust symbols includes `language` too. The Neo4j writer (`neo4j_graph.py`) stores a fixed property set, so it doesn't persist that field yet, but the module prefix of the symbol id identifies the language.
 
 ## What each adapter extracts

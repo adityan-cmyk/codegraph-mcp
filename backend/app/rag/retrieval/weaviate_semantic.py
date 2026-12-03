@@ -93,6 +93,8 @@ def _code_chunk_schema():
         Property(name="content", data_type=DataType.TEXT, tokenization=Tokenization.WORD),
         Property(name="start_line", data_type=DataType.INT),
         Property(name="end_line", data_type=DataType.INT),
+        # multi-repo: the repository a chunk belongs to (filterable)
+        Property(name="repo", data_type=DataType.TEXT, tokenization=Tokenization.FIELD),
     ]
 
 
@@ -221,6 +223,22 @@ class WeaviateSemanticIndex:
                 properties=_code_chunk_schema(),
                 vectorizer_config=Configure.Vectorizer.none(),
             )
+            return
+        self._ensure_repo_property(name)
+
+    def _ensure_repo_property(self, name: str) -> None:
+        """Collections created before multi-repo lack `repo`: add it (objects
+        written before keep it unset — a repo filter needs a full re-index,
+        which switching to several repos requires anyway)."""
+        try:
+            collection = self._get_client().collections.get(name)
+            existing = {p.name for p in collection.config.get().properties}
+            if "repo" not in existing:
+                collection.config.add_property(
+                    Property(name="repo", data_type=DataType.TEXT, tokenization=Tokenization.FIELD)
+                )
+        except Exception:
+            logger.debug("could not add repo property to %s", name, exc_info=True)
 
     def _ensure_schema(self) -> None:
         if self._client is None:
@@ -391,6 +409,8 @@ class WeaviateSemanticIndex:
         return self._collection_cache[name]
 
     def upsert_chunks(self, chunks: list[CodeChunk]) -> None:
+        from app.core.repos import chunk_repo
+
         write_name = self._shadow_collection or self._active_collection
         collection = self._get_collection(write_name)
         batch_size = 20
@@ -425,6 +445,7 @@ class WeaviateSemanticIndex:
                             "content": chunk.content,
                             "start_line": chunk.start_line,
                             "end_line": chunk.end_line,
+                            "repo": chunk_repo(chunk),
                         },
                         uuid=obj_uuid,
                         vector=vec,
@@ -474,18 +495,24 @@ class WeaviateSemanticIndex:
 
     # ---- reads (always hit active collection) ----
 
-    def query_chunks(self, query: str, limit: int = 5, collection_name: str | None = None) -> list[SemanticMatch]:
+    def query_chunks(self, query: str, limit: int = 5, collection_name: str | None = None,
+                     repo: str | None = None) -> list[SemanticMatch]:
         """Hybrid search on the active collection — or on `collection_name`
-        (the pre-swap eval gate scores the shadow before it is promoted)."""
+        (the pre-swap eval gate scores the shadow before it is promoted).
+        repo: restrict to one repository (multi-repo `repo` property)."""
         collection = self._get_client().collections.get(collection_name or self._active_collection)
         query_vec = embed_text(query)
 
+        kwargs: dict = {}
+        if repo:
+            kwargs["filters"] = Filter.by_property("repo").equal(repo)
         response = collection.query.hybrid(
             query=query,
             vector=query_vec,
             alpha=0.5,
             limit=limit,
             return_metadata=MetadataQuery(distance=True, score=True),
+            **kwargs,
         )
 
         results: list[SemanticMatch] = []
@@ -541,6 +568,7 @@ class WeaviateSemanticIndex:
                 content=obj.properties["content"],
                 start_line=obj.properties["start_line"],
                 end_line=obj.properties["end_line"],
+                repo=_multi_repo_name(obj.properties.get("repo")),
             )
         except Exception:
             return None
@@ -548,3 +576,14 @@ class WeaviateSemanticIndex:
     def close(self) -> None:
         if self._client is not None:
             self._client.close()
+
+
+def _multi_repo_name(value) -> str:
+    """CodeChunk.repo from the stored property: set only with several repos
+    (single-repo chunks keep repo='' exactly as before)."""
+    try:
+        from app.core.repos import is_multi_repo
+
+        return str(value or "") if is_multi_repo() else ""
+    except Exception:
+        return ""

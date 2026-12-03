@@ -58,11 +58,19 @@ class IndexMetadataRepository(ABC):
         removed_edge_keys: list[tuple[str, str]],
         last_indexed_commit: str = "",
         symbol_set_hash: str = "",
+        repo_commits: dict[str, str] | None = None,
     ) -> None:
+        """repo_commits (multi-repo): {repo: commit} merged into the active
+        snapshot's per-repo commit map."""
         raise NotImplementedError
 
     def update_last_indexed_commit(self, commit: str) -> None:
         """Move the active snapshot's commit pointer without rewriting it."""
+        raise NotImplementedError
+
+    def update_repo_commit(self, repo: str, commit: str, *, mirror_legacy: bool = False) -> None:
+        """Move one repo's commit pointer (multi-repo); mirror_legacy also
+        moves last_indexed_commit (which mirrors the first repo)."""
         raise NotImplementedError
 
     # Durable serving pointers (active Weaviate collection, ...). Backends

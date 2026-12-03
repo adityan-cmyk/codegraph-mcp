@@ -964,58 +964,67 @@ class HttpLinkScanner:
         return links_to_edges(self.links(all_chunks))
 
     def links(self, all_chunks: list[CodeChunk]) -> list[HttpLink]:
-        handlers = self.handlers(all_chunks)
-        if not handlers or not self.facts.clients:
-            return []
-        by_path: dict[str, list[tuple[str | None, str, str]]] = defaultdict(list)
-        by_variant: dict[str, list[tuple[str | None, str, str]]] = defaultdict(list)
-        by_depth: dict[int, list[tuple[str | None, str, str]]] = defaultdict(list)
-        for method, path, hid, _raw in handlers:
-            by_path[path].append((method, hid, path))
-            if PLACEHOLDER in path:
-                by_depth[path.count("/")].append((method, hid, path))
-            for v in path_variants(path, self.base_prefixes):
-                by_variant[v].append((method, hid, path))
-        chunk_lines = {c.symbol_id: (c.file_path, c.start_line) for c in all_chunks}
-        links: list[HttpLink] = []
-        dropped = 0
-        for call in self.facts.clients:
-            path = normalize_path(call.url)
-            if path is None:
-                continue
+        return match_clients(
+            self.handlers(all_chunks), self.facts.clients,
+            {c.symbol_id: (c.file_path, c.start_line) for c in all_chunks}, self.base_prefixes,
+        )
 
-            def pick(entries, want=call.method):
-                return [(m, h, p) for m, h, p in entries if want is None or m is None or m == want]
 
-            hits = pick(by_path.get(path, []))
-            if not hits:
-                for v in path_variants(path, self.base_prefixes):
-                    hits = pick(by_path.get(v, []))
-                    if hits:
-                        break
-            if not hits:
-                hits = pick(by_variant.get(path, []))
-            if not hits:
-                # concrete client path vs parameterized route: /users/7 ~ /users/{}
-                for cand in [path, *path_variants(path, self.base_prefixes)]:
-                    nseg = cand.count("/")
-                    hits = pick([e for e in by_depth.get(nseg, []) if path_matches(e[2], cand)])
-                    if hits:
-                        break
-            handler_ids = {h for _, h, _ in hits if h != call.source_id}
-            if not handler_ids:
+def match_clients(handlers: list[tuple[str | None, str, str, str]], clients: list[ClientCall],
+                  chunk_lines: dict[str, tuple[str, int]], base_prefixes: list[str]) -> list[HttpLink]:
+    """Link client calls to handlers [(method, normalized path, handler_id,
+    raw path)] — one scanner's own (single repo) or every repo's (multi-repo,
+    ids repo-prefixed)."""
+    if not handlers or not clients:
+        return []
+    by_path: dict[str, list[tuple[str | None, str, str]]] = defaultdict(list)
+    by_variant: dict[str, list[tuple[str | None, str, str]]] = defaultdict(list)
+    by_depth: dict[int, list[tuple[str | None, str, str]]] = defaultdict(list)
+    for method, path, hid, _raw in handlers:
+        by_path[path].append((method, hid, path))
+        if PLACEHOLDER in path:
+            by_depth[path.count("/")].append((method, hid, path))
+        for v in path_variants(path, base_prefixes):
+            by_variant[v].append((method, hid, path))
+    links: list[HttpLink] = []
+    dropped = 0
+    for call in clients:
+        path = normalize_path(call.url)
+        if path is None:
+            continue
+
+        def pick(entries, want=call.method):
+            return [(m, h, p) for m, h, p in entries if want is None or m is None or m == want]
+
+        hits = pick(by_path.get(path, []))
+        if not hits:
+            for v in path_variants(path, base_prefixes):
+                hits = pick(by_path.get(v, []))
+                if hits:
+                    break
+        if not hits:
+            hits = pick(by_variant.get(path, []))
+        if not hits:
+            # concrete client path vs parameterized route: /users/7 ~ /users/{}
+            for cand in [path, *path_variants(path, base_prefixes)]:
+                nseg = cand.count("/")
+                hits = pick([e for e in by_depth.get(nseg, []) if path_matches(e[2], cand)])
+                if hits:
+                    break
+        handler_ids = {h for _, h, _ in hits if h != call.source_id}
+        if not handler_ids:
+            continue
+        if len(handler_ids) > MAX_HANDLERS:
+            dropped += 1
+            continue
+        for m, h, p in hits:
+            if h == call.source_id:
                 continue
-            if len(handler_ids) > MAX_HANDLERS:
-                dropped += 1
-                continue
-            for m, h, p in hits:
-                if h == call.source_id:
-                    continue
-                hf, hl = chunk_lines.get(h, ("", 0))
-                links.append(HttpLink(call.source_id, h, call.method or m, p, call.file_path, call.line, hf, hl))
-        if dropped:
-            logger.info("http links: dropped %d ambiguous client calls (>%d handlers)", dropped, MAX_HANDLERS)
-        return links
+            hf, hl = chunk_lines.get(h, ("", 0))
+            links.append(HttpLink(call.source_id, h, call.method or m, p, call.file_path, call.line, hf, hl))
+    if dropped:
+        logger.info("http links: dropped %d ambiguous client calls (>%d handlers)", dropped, MAX_HANDLERS)
+    return links
 
 
 def route_label(method: str | None, path: str) -> str:
@@ -1091,6 +1100,84 @@ def safe_link(scanner: HttpLinkScanner | None, all_chunks: list[CodeChunk]) -> l
         return []
 
 
+def _qualified(repo: str, sid: str) -> str:
+    from app.core.repos import qualify
+
+    return qualify(repo, sid)
+
+
+def link_across(parts: list[tuple[str, HttpLinkScanner | None, list[CodeChunk]]]) -> list[GraphEdge]:
+    """Multi-repo linking: every repo's clients against every repo's route
+    handlers (a frontend repo's fetch -> a backend repo's FastAPI route).
+    parts = [(repo name, that repo's scanner, its chunks with LOCAL ids)];
+    each scanner resolves its own handlers/clients in its repo's id space,
+    ids are then repo-prefixed, so equal paths/names in two repos never
+    collide. Same-repo links come out exactly as a per-repo pass would."""
+    handlers: list[tuple[str | None, str, str, str]] = []
+    clients: list[ClientCall] = []
+    chunk_lines: dict[str, tuple[str, int]] = {}
+    base_prefixes: list[str] = []
+    for repo, scanner, chunks in parts:
+        if scanner is None:
+            continue
+        base_prefixes = base_prefixes or list(scanner.base_prefixes)
+        for method, path, hid, raw in scanner.handlers(chunks):
+            handlers.append((method, path, _qualified(repo, hid), raw))
+        for call in scanner.facts.clients:
+            clients.append(ClientCall(call.method, call.url, _qualified(repo, call.source_id),
+                                      call.file_path, call.line))
+        for c in chunks:
+            chunk_lines[_qualified(repo, c.symbol_id)] = (c.file_path, c.start_line)
+    edges = links_to_edges(match_clients(handlers, clients, chunk_lines, base_prefixes))
+    from app.core.repos import repo_of
+
+    return [e.model_copy(update={"repo": repo_of(e.source_symbol_id)}) for e in edges]
+
+
+def safe_link_across(parts: list[tuple[str, HttpLinkScanner | None, list[CodeChunk]]]) -> list[GraphEdge]:
+    if not any(scanner is not None for _r, scanner, _c in parts):
+        return []
+    try:
+        edges = link_across(parts)
+        if edges:
+            cross = sum(1 for e in edges if e.source_symbol_id.split("//", 1)[0] != e.target_symbol_id.split("//", 1)[0])
+            logger.info("http links: %d client->handler CALLS edges (%d cross-repo)", len(edges), cross)
+        return edges
+    except Exception:
+        logger.warning("http link pass failed — index continues without cross-language edges", exc_info=True)
+        return []
+
+
+def _scan_tree(scanner: HttpLinkScanner, repository_path: Path, all_chunks: list[CodeChunk],
+               adapters: list | None) -> None:
+    """Feed a repo's files (re-read from disk behind the marker gate) to scanner."""
+    from app.rag.languages import adapter_for_path
+
+    by_file: dict[str, list[CodeChunk]] = defaultdict(list)
+    for c in all_chunks:
+        by_file[c.file_path].append(c)
+    for rel, chunks in by_file.items():
+        adapter = adapter_for_path(rel, adapters) if adapters else None
+        if adapter is None or not chunks or chunks[0].language == "sql":
+            continue
+        try:
+            path = Path(repository_path) / rel
+            if path.stat().st_size > 1_000_000:
+                continue
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        is_next = _NEXT_APP_ROUTE.search(rel) or _NEXT_PAGES_API.search(rel)
+        if not is_next and not _MARKERS.search(source):
+            continue
+        if chunks[0].language == "rust":
+            from app.rag.languages.base import FileExtraction
+
+            scanner.add_file(rel, source, FileExtraction(chunks=chunks))
+        else:
+            scanner.add_file(rel, source, adapter.extract(rel, source))
+
+
 def incremental_edges(
     repository_path: Path,
     all_chunks: list[CodeChunk],
@@ -1104,32 +1191,30 @@ def incremental_edges(
     if scanner is None or not source_ids:
         return []
     try:
-        from app.rag.languages import adapter_for_path
-
-        by_file: dict[str, list[CodeChunk]] = defaultdict(list)
-        for c in all_chunks:
-            by_file[c.file_path].append(c)
-        for rel, chunks in by_file.items():
-            adapter = adapter_for_path(rel, adapters) if adapters else None
-            if adapter is None or not chunks or chunks[0].language == "sql":
-                continue
-            try:
-                path = Path(repository_path) / rel
-                if path.stat().st_size > 1_000_000:
-                    continue
-                source = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            is_next = _NEXT_APP_ROUTE.search(rel) or _NEXT_PAGES_API.search(rel)
-            if not is_next and not _MARKERS.search(source):
-                continue
-            if chunks[0].language == "rust":
-                from app.rag.languages.base import FileExtraction
-
-                scanner.add_file(rel, source, FileExtraction(chunks=chunks))
-            else:
-                scanner.add_file(rel, source, adapter.extract(rel, source))
+        _scan_tree(scanner, repository_path, all_chunks, adapters)
         return [e for e in scanner.link(all_chunks) if e.source_symbol_id in source_ids]
+    except Exception:
+        logger.warning("incremental http link pass failed", exc_info=True)
+        return []
+
+
+def incremental_edges_across(
+    parts: list[tuple[str, Path, list[CodeChunk], list | None]],
+    source_ids: set[str],
+) -> list[GraphEdge]:
+    """Multi-repo incremental_edges: parts = [(repo, path, LOCAL chunks,
+    adapters)] for every repo; returns edges (repo-prefixed ids) out of the
+    modified symbols (`source_ids`, prefixed) into handlers of any repo."""
+    if not source_ids:
+        return []
+    try:
+        link_parts: list[tuple[str, HttpLinkScanner | None, list[CodeChunk]]] = []
+        for repo, path, chunks, adapters in parts:
+            scanner = make_scanner(adapters)
+            if scanner is not None:
+                _scan_tree(scanner, path, chunks, adapters)
+            link_parts.append((repo, scanner, chunks))
+        return [e for e in link_across(link_parts) if e.source_symbol_id in source_ids]
     except Exception:
         logger.warning("incremental http link pass failed", exc_info=True)
         return []
@@ -1157,4 +1242,5 @@ __all__ = [
     "HttpLinkScanner", "HttpLink", "normalize_path", "normalize_route_path", "path_matches", "path_variants",
     "parse_base_prefixes", "route_label", "parse_route_label", "links_to_edges", "http_links_enabled",
     "make_scanner", "safe_link", "incremental_edges", "edges_from_sources", "USAGE_MODE", "MAX_HANDLERS",
+    "match_clients", "link_across", "safe_link_across", "incremental_edges_across",
 ]

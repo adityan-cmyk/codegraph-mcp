@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+import json
 from uuid import uuid4
 
 import psycopg
@@ -35,6 +36,8 @@ _CONTENT_CONTEXT = "index_code_chunks.content"
 
 
 def _chunk_params(snapshot_id: str, chunk: CodeChunk) -> tuple:
+    from app.core.repos import chunk_repo
+
     return (
         snapshot_id,
         chunk.symbol_id,
@@ -46,22 +49,36 @@ def _chunk_params(snapshot_id: str, chunk: CodeChunk) -> tuple:
         chunk.end_line,
         chunk.is_test,
         chunk.visibility,
+        chunk_repo(chunk),
     )
 
 
 def _edge_params(snapshot_id: str, edge: GraphEdge) -> tuple:
+    from app.core.repos import repo_of
+
     return (
         snapshot_id,
         edge.source_symbol_id,
         edge.target_symbol_id,
         edge.relation,
         list(edge.usage_modes),
+        edge.repo or repo_of(edge.source_symbol_id),
     )
 
 
+def _parse_repo_commits(raw) -> dict[str, str]:
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in value.items()} if isinstance(value, dict) else {}
+
+
 _SELECT_SNAPSHOT = (
-    "SELECT snapshot_id, repository_path, files_indexed, created_at, last_indexed_commit, symbol_set_hash "
-    "FROM index_snapshots "
+    "SELECT snapshot_id, repository_path, files_indexed, created_at, last_indexed_commit, symbol_set_hash, "
+    "repo_commits FROM index_snapshots "
 )
 
 
@@ -174,6 +191,15 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 cursor.execute("UPDATE index_snapshots SET state = 'active' WHERE is_active = TRUE AND state <> 'active'")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'")
+                # Multi-repo (app/core/repos.py): the repository a chunk/edge
+                # belongs to and per-repo last indexed commits (JSON
+                # {repo: sha}). Rows written before this column get ''
+                # = the implicit single repo.
+                cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS repo TEXT NOT NULL DEFAULT ''")
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS index_code_chunks_repo_idx ON index_code_chunks(snapshot_id, repo)"
+                )
+                cursor.execute("ALTER TABLE index_snapshots ADD COLUMN IF NOT EXISTS repo_commits TEXT NOT NULL DEFAULT '{}'")
                 # Single-column key for batched key rotation
                 # (python -m app.security.rotate walks by chunk_id).
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS chunk_id BIGSERIAL")
@@ -185,6 +211,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 # snapshot replays as a CALLS edge until the next full index.
                 cursor.execute("ALTER TABLE index_graph_edges ADD COLUMN IF NOT EXISTS relation TEXT NOT NULL DEFAULT 'calls'")
                 cursor.execute("ALTER TABLE index_graph_edges ADD COLUMN IF NOT EXISTS usage_modes TEXT[] NOT NULL DEFAULT '{}'")
+                cursor.execute("ALTER TABLE index_graph_edges ADD COLUMN IF NOT EXISTS repo TEXT NOT NULL DEFAULT ''")
                 # The old PK (snapshot, source, target) merged a CALLS and a
                 # USES edge between the same pair into one row. Swap it for a
                 # relation-inclusive PK — guarded so it runs once.
@@ -262,8 +289,8 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 cursor.execute(
                     """
                     INSERT INTO index_snapshots (snapshot_id, repository_path, files_indexed, created_at, is_active,
-                                                 last_indexed_commit, symbol_set_hash, state)
-                    VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'candidate')
+                                                 last_indexed_commit, symbol_set_hash, state, repo_commits)
+                    VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'candidate', %s)
                     """,
                     (
                         snapshot_id,
@@ -272,21 +299,22 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                         created_at,
                         snapshot.last_indexed_commit,
                         snapshot.symbol_set_hash or compute_symbol_set_hash(snapshot.chunks),
+                        json.dumps(snapshot.repo_commits or {}, sort_keys=True),
                     ),
                 )
                 cursor.executemany(
                     """
                     INSERT INTO index_code_chunks (
                         snapshot_id, symbol_id, file_path, language, kind, content, start_line, end_line,
-                        is_test, visibility
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        is_test, visibility, repo
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     [_chunk_params(snapshot_id, chunk) for chunk in unique_chunks],
                 )
                 cursor.executemany(
                     """
-                    INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id, relation, usage_modes)
-                    VALUES (%s, %s, %s, %s, %s)
+                    INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id, relation, usage_modes, repo)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     """,
                     [_edge_params(snapshot_id, edge) for edge in unique_edges],
                 )
@@ -380,7 +408,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 cursor.execute(
                     """
                     SELECT symbol_id, file_path, language, kind, content, start_line, end_line,
-                           is_test, visibility
+                           is_test, visibility, repo
                     FROM index_code_chunks
                     WHERE snapshot_id = %s
                     ORDER BY file_path, start_line, symbol_id
@@ -390,7 +418,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 chunk_rows = cursor.fetchall()
                 cursor.execute(
                     """
-                    SELECT source_symbol_id, target_symbol_id, relation, usage_modes
+                    SELECT source_symbol_id, target_symbol_id, relation, usage_modes, repo
                     FROM index_graph_edges
                     WHERE snapshot_id = %s
                     ORDER BY source_symbol_id, target_symbol_id, relation
@@ -405,6 +433,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 created_at=snapshot_row["created_at"],
                 last_indexed_commit=snapshot_row["last_indexed_commit"] or "",
                 symbol_set_hash=snapshot_row.get("symbol_set_hash") or "",
+                repo_commits=_parse_repo_commits(snapshot_row.get("repo_commits")),
                 chunks=[
                     CodeChunk.model_validate({**row, "content": decrypt(row["content"], _CONTENT_CONTEXT)})
                     for row in chunk_rows
@@ -420,6 +449,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
         removed_edge_keys: list[tuple[str, str]],
         last_indexed_commit: str = "",
         symbol_set_hash: str = "",
+        repo_commits: dict[str, str] | None = None,
     ) -> None:
         """Update the active snapshot in-place without full re-insert.
 
@@ -469,8 +499,8 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                         """
                         INSERT INTO index_code_chunks (
                             snapshot_id, symbol_id, file_path, language, kind, content, start_line, end_line,
-                            is_test, visibility
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            is_test, visibility, repo
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         [_chunk_params(snapshot_id, chunk) for chunk in unique],
                     )
@@ -486,8 +516,8 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                     )
                     cursor.executemany(
                         """
-                        INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id, relation, usage_modes)
-                        VALUES (%s, %s, %s, %s, %s)
+                        INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id, relation, usage_modes, repo)
+                        VALUES (%s, %s, %s, %s, %s, %s)
                         """,
                         [_edge_params(snapshot_id, edge) for edge in unique_e],
                     )
@@ -502,6 +532,38 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                         WHERE snapshot_id = %s
                         """,
                         (last_indexed_commit, symbol_set_hash, snapshot_id),
+                    )
+                if repo_commits:
+                    self._merge_repo_commits(cursor, snapshot_id, repo_commits)
+            connection.commit()
+
+    @staticmethod
+    def _merge_repo_commits(cursor, snapshot_id: str, repo_commits: dict[str, str]) -> None:
+        cursor.execute(
+            "SELECT repo_commits FROM index_snapshots WHERE snapshot_id = %s FOR UPDATE", (snapshot_id,)
+        )
+        row = cursor.fetchone()
+        merged = _parse_repo_commits(row["repo_commits"] if row else "{}")
+        merged.update({k: v for k, v in repo_commits.items() if v})
+        cursor.execute(
+            "UPDATE index_snapshots SET repo_commits = %s WHERE snapshot_id = %s",
+            (json.dumps(merged, sort_keys=True), snapshot_id),
+        )
+
+    def update_repo_commit(self, repo: str, commit: str, *, mirror_legacy: bool = False) -> None:
+        """Move one repo's commit pointer (multi-repo incremental sync);
+        mirror_legacy also moves last_indexed_commit (the first repo's)."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT snapshot_id FROM index_snapshots WHERE is_active = TRUE LIMIT 1")
+                row = cursor.fetchone()
+                if row is None:
+                    return
+                self._merge_repo_commits(cursor, row["snapshot_id"], {repo: commit})
+                if mirror_legacy:
+                    cursor.execute(
+                        "UPDATE index_snapshots SET last_indexed_commit = %s WHERE snapshot_id = %s",
+                        (commit, row["snapshot_id"]),
                     )
             connection.commit()
 

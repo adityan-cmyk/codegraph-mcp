@@ -517,7 +517,7 @@ class IndexLifecycleReviewFixesTestCase(unittest.TestCase):
 
         params = repo._edge_params("snap", GraphEdge(source_symbol_id="a", target_symbol_id="b",
                                                      relation="uses", usage_modes=["import"]))
-        self.assertEqual(params, ("snap", "a", "b", "uses", ["import"]))
+        self.assertEqual(params, ("snap", "a", "b", "uses", ["import"], "default"))
         deduped = repo._dedupe_edges([
             GraphEdge(source_symbol_id="a", target_symbol_id="b", relation="calls"),
             GraphEdge(source_symbol_id="a", target_symbol_id="b", relation="uses"),

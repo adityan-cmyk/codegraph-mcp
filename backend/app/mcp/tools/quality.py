@@ -11,6 +11,7 @@ from app.mcp.tools._common import (
     _callers_of,
     _get_symbol_metadata,
     _is_noise_symbol,
+    _repo_filter,
     _sccs,
     _short_name,
 )
@@ -135,6 +136,10 @@ def _extract_assertions(test_row: dict) -> list[dict[str, object]]:
     from app.core.config import settings
 
     root = Path(settings.codebase_root_path or "/repos/codebase").resolve()
+    from app.core.repos import get_repo, is_multi_repo, repo_of
+
+    if is_multi_repo():
+        root = Path(get_repo(repo_of(test_row["symbol_id"])).path).resolve()
     try:
         target = (root / file_path).resolve()
         # file_path comes from the index, not the client — still refuse any
@@ -157,29 +162,80 @@ def _extract_assertions(test_row: dict) -> list[dict[str, object]]:
     return out
 
 
-def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_prefix: str = "") -> dict[str, object]:
-    """Rank files by combined risk: git churn (commits in last N days) x graph connectivity x missing test coverage. High churn + highly connected + untested = change hotspot — where regressions are most likely and review effort is best spent. Use this to prioritize review and test-writing. Read-only, safe to call anytime."""
+def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_prefix: str = "",
+                  repo: str = "") -> dict[str, object]:
+    """Rank files by combined risk: git churn (commits in last N days) x graph connectivity x missing test coverage. High churn + highly connected + untested = change hotspot — where regressions are most likely and review effort is best spent. Use this to prioritize review and test-writing. Multi-repo servers: each repo's own git history; optional repo restricts to one repository (hotspots then carry a repo field). Read-only, safe to call anytime."""
     limit = max(1, min(limit, 50))
     days = max(1, min(days, 365))
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return err
 
     from app.core.query_cache import cache_get, cache_set
+    from app.core.repos import configured_repos, is_multi_repo
 
     cache_args = {"days": days, "limit": limit, "min_churn": min_churn, "module_prefix": module_prefix}
+    if repo_name:
+        cache_args["repo"] = repo_name
     cached = cache_get("hotspots", cache_args)
     if cached is not None:
         return cached
 
-    try:
-        from app.rag.ingestion.git_ingestor import get_file_churn
-        churn = get_file_churn(days)
-    except Exception as exc:
-        return {"error": f"git history unavailable: {exc}"}
-
     from app.core.index_store import index_metadata_store
-    snapshot = index_metadata_store.load_snapshot()
-    if not snapshot:
-        return {"error": "index snapshot unavailable — trigger a reindex"}
 
+    if not is_multi_repo():
+        try:
+            from app.rag.ingestion.git_ingestor import get_file_churn
+            churn = get_file_churn(days)
+        except Exception as exc:
+            return {"error": f"git history unavailable: {exc}"}
+        snapshot = index_metadata_store.load_snapshot()
+        if not snapshot:
+            return {"error": "index snapshot unavailable — trigger a reindex"}
+        hotspots = _repo_hotspots(None, snapshot.chunks, churn, days, min_churn, module_prefix)
+    else:
+        snapshot = index_metadata_store.load_snapshot()
+        if not snapshot:
+            return {"error": "index snapshot unavailable — trigger a reindex"}
+        from app.core.repos import chunks_of
+        from app.rag.ingestion.git_ingestor import get_file_churn
+
+        hotspots = []
+        errors: dict[str, str] = {}
+        for cfg in configured_repos():
+            if repo_name and cfg.name != repo_name:
+                continue
+            try:
+                churn = get_file_churn(days, cfg.path)
+            except Exception as exc:
+                errors[cfg.name] = f"git history unavailable: {exc}"
+                continue
+            hotspots.extend(_repo_hotspots(cfg, chunks_of(snapshot.chunks, cfg.name), churn, days, min_churn,
+                                           module_prefix))
+        if errors and not hotspots and len(errors) == (1 if repo_name else len(configured_repos())):
+            return {"error": "; ".join(f"{k}: {v}" for k, v in errors.items())}
+
+    hotspots.sort(key=lambda h: h["score"], reverse=True)
+    payload = {
+        "window_days": days,
+        "min_churn": min_churn,
+        "hotspot_count": len(hotspots),
+        "hotspots": hotspots[:limit],
+        "method": "score = commits x min(top-symbol connections,100)/10 x test penalty (1.5/1.25/1.0) x incident factor (1 + 0.05 x fix-or-revert commits, capped 1.5)",
+    }
+    if repo_name and is_multi_repo():
+        payload["repo"] = repo_name
+    cache_set("hotspots", cache_args, payload, ttl=4*3600, tags=["graph", "git", "tests"])
+    return payload
+
+
+def _repo_hotspots(cfg, chunks: list, churn: dict[str, int], days: int, min_churn: int,
+                   module_prefix: str) -> list[dict[str, object]]:
+    """Hotspots of one repo (cfg None = single-repo mode: the historical
+    calls, no repo arguments). File paths are repo-relative on both sides."""
+    from app.core.repos import qualify
+
+    repo_path = cfg.path if cfg is not None else None
     # Accept crate NAMES as prefixes: 'au-client' translates to the symbol-id
     # prefix 'crates::au::client' via the crate graph — name-built filters
     # silently matched nothing before
@@ -187,15 +243,18 @@ def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_pr
         try:
             from app.rag.ingestion.crate_graph import load_crate_graph
 
-            for info in load_crate_graph().values():
+            for info in (load_crate_graph(repo_path) if repo_path else load_crate_graph()).values():
                 if module_prefix in (info.get("path"), info.get("path", "").removesuffix("/src")) or module_prefix == info.get("module_prefix"):
                     module_prefix = info["module_prefix"]
                     break
         except Exception:
             logger.debug("non-fatal error swallowed", exc_info=True)
+        if cfg is not None:
+            # stored ids are '<repo>//<id>': accept a prefix given either way
+            module_prefix = qualify(cfg.name, module_prefix)
 
     file_symbols: dict[str, list] = {}
-    for c in snapshot.chunks:
+    for c in chunks:
         if not c.file_path or c.is_test or _is_noise_symbol(c.symbol_id):
             continue
         if c.kind not in ("fn", "impl"):
@@ -215,7 +274,7 @@ def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_pr
         from app.rag.ingestion.git_ingestor import get_recent_history
         import re as _re
         _FIX_RE = _re.compile(r"\b(fix|hotfix|revert)\b", _re.IGNORECASE)
-        for commit in get_recent_history(days):
+        for commit in (get_recent_history(days, repo_path) if repo_path else get_recent_history(days)):
             if _FIX_RE.search(commit.get("subject") or ""):
                 for f in commit.get("files") or []:
                     fix_counts[f] = fix_counts.get(f, 0) + 1
@@ -227,7 +286,7 @@ def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_pr
     ownership: dict[str, dict] = {}
     try:
         from app.rag.ingestion.git_ingestor import get_ownership
-        ownership = get_ownership(days)
+        ownership = get_ownership(days, repo_path) if repo_path else get_ownership(days)
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
@@ -256,7 +315,7 @@ def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_pr
         incident_factor = 1.0 + min(fix_commits, 10) * 0.05
         owner_factor = 1.1 if (top_author_share >= 0.8 and commit_count >= 5) else 1.0
         score = commit_count * max(degree_factor, 0.1) * test_factor * incident_factor * owner_factor
-        hotspots.append({
+        entry: dict[str, object] = {
             "file_path": file_path,
             "score": round(score, 1),
             "components": {
@@ -276,25 +335,26 @@ def find_hotspots(days: int = 30, limit: int = 15, min_churn: int = 3, module_pr
                 "line_range": [max_sym.start_line, max_sym.end_line],
             },
             "symbol_count": len(symbols),
-        })
-
-    hotspots.sort(key=lambda h: h["score"], reverse=True)
-    payload = {
-        "window_days": days,
-        "min_churn": min_churn,
-        "hotspot_count": len(hotspots),
-        "hotspots": hotspots[:limit],
-        "method": "score = commits x min(top-symbol connections,100)/10 x test penalty (1.5/1.25/1.0) x incident factor (1 + 0.05 x fix-or-revert commits, capped 1.5)",
-    }
-    cache_set("hotspots", cache_args, payload, ttl=4*3600, tags=["graph", "git", "tests"])
-    return payload
+        }
+        if cfg is not None:
+            entry["repo"] = cfg.name
+        hotspots.append(entry)
+    return hotspots
 
 
-def find_cycles(min_size: int = 2, limit: int = 10) -> dict[str, object]:
-    """Find dependency cycles between modules — strongly connected components in the module-level call/type graph. Circular dependencies make changes ripple unpredictably and block clean testing; use this to find refactoring targets. Read-only, safe to call anytime."""
+def find_cycles(min_size: int = 2, limit: int = 10, repo: str = "") -> dict[str, object]:
+    """Find dependency cycles between modules — strongly connected components in the module-level call/type graph. Circular dependencies make changes ripple unpredictably and block clean testing; use this to find refactoring targets. Optional repo: only modules of one indexed repository (multi-repo servers). Read-only, safe to call anytime."""
     limit = max(1, min(limit, 30))
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return err
 
     edges = graph_index.get_module_edges()
+    from app.core.repos import id_prefix
+
+    prefix = id_prefix(repo_name)
+    if prefix:
+        edges = [(a, b) for a, b in edges if a.startswith(prefix) and b.startswith(prefix)]
     if not edges:
         return {"cycles": [], "cycle_count": 0, "note": "no cross-module edges in the graph"}
 
@@ -323,14 +383,27 @@ def find_cycles(min_size: int = 2, limit: int = 10) -> dict[str, object]:
     }
 
 
-def find_dead_code(limit: int = 50, module_prefix: str = "") -> dict[str, object]:
-    """Find symbols with zero inbound callers or type-references in the index — cleanup candidates and a parser-accuracy check (false positives usually point to missed edges from dynamic dispatch, macros, or trait objects). Excludes test files, pseudo-symbols, and main/entry functions. Optional: module_prefix to scope, limit (default 50)."""
+def find_dead_code(limit: int = 50, module_prefix: str = "", repo: str = "") -> dict[str, object]:
+    """Find symbols with zero inbound callers or type-references in the index — cleanup candidates and a parser-accuracy check (false positives usually point to missed edges from dynamic dispatch, macros, or trait objects). Excludes test files, pseudo-symbols, and main/entry functions. Optional: module_prefix to scope, limit (default 50), repo to restrict to one indexed repository (multi-repo servers; module_prefix is then relative to the repo)."""
     limit = max(1, min(limit, 200))
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return err
+    from app.core.repos import configured_repos, has_repo_prefix, is_multi_repo, qualify
+
+    # stored ids are '<repo>//<id>' with several repos: a plain module_prefix
+    # applies inside the chosen repo (or every repo when none is given)
+    if not is_multi_repo() or has_repo_prefix(module_prefix):
+        prefixes = [module_prefix]
+    elif repo_name:
+        prefixes = [qualify(repo_name, module_prefix) if module_prefix else f"{repo_name}//"]
+    else:
+        prefixes = [f"{r.name}//{module_prefix}" for r in configured_repos()]
     with graph_index._active()._get_driver().session() as session:
         result = session.run(
             """
             MATCH (s:Symbol {gen: $gen})
-            WHERE (s.id STARTS WITH $prefix)
+            WHERE any(p IN $prefixes WHERE s.id STARTS WITH p)
               AND NOT EXISTS { ()-[:CALLS]->(s) }
               AND NOT EXISTS { ()-[:USES]->(s) }
               AND NOT s.id ENDS WITH '::file_summary'
@@ -344,7 +417,7 @@ def find_dead_code(limit: int = 50, module_prefix: str = "") -> dict[str, object
             LIMIT $limit
             """,
             gen=graph_index._active()._gen,
-            prefix=module_prefix,
+            prefixes=prefixes,
             limit=limit,
         )
         dead = [
@@ -355,6 +428,9 @@ def find_dead_code(limit: int = 50, module_prefix: str = "") -> dict[str, object
             }
             for r in result
         ]
+    from app.core.repos import annotate
+
+    annotate(dead)
     return {
         "dead_symbols": dead,
         "count": len(dead),

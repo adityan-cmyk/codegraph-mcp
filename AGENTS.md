@@ -16,7 +16,7 @@ Two **consolidated** tools cover the most-used families: `search` (`mode`: name 
 |---|---|
 | `search` | Consolidated search — `mode=name` (default, = search_symbols), `batch` (`queries` list), `fuzzy` (= search_symbols_enhanced), `semantic` (= semantic_search) |
 | `blast_radius` | Consolidated blast radius — `symbol_id` (= get_blast_radius), `+detailed=true` (= get_blast_radius_detailed), or `symbol_ids` (= batch_blast_radius) |
-| `search_symbols` | FIRST — find exact symbol_ids by partial name (e.g. "CatalogClient") |
+| `search_symbols` | FIRST — find exact symbol_ids by partial name (e.g. "CatalogClient"); optional `repo` filter on multi-repo servers |
 | `search_symbols_batch` | Resolve many names in ONE call (imports, call targets) — cuts round trips |
 | `search_symbols_enhanced` | When search_symbols returns 0 — searches file paths, short names, fuzzy matching |
 | `get_blast_radius` | Get callers, callees, type-users, used-types for a symbol + risk score + usage modes + optional usage_modes_filter |
@@ -24,12 +24,12 @@ Two **consolidated** tools cover the most-used families: `search` (`mode`: name 
 | `batch_blast_radius` | Get blast radius for multiple changed symbols at once |
 | `get_symbol_content` | Read the full source code of a symbol |
 | `semantic_search` | Find code by meaning (e.g. "payment validation logic"). 30s timeout, hybrid BM25+vector, auto-fallback to graph search |
-| `analyze_pr_diff` | Parse a git diff, classify change types (new/signature_change/body_only/trait_impl/struct_field/deleted), get blast radius in one call |
+| `analyze_pr_diff` | Parse a git diff, classify change types (new/signature_change/body_only/trait_impl/struct_field/deleted), get blast radius in one call. Multi-repo: pass `repo` (else inferred from the diff paths) |
 | `find_dependency_path` | How does symbol A affect symbol B? Shortest path. Prefers CALLS over USES. |
 | `traverse_graph` | Multi-hop impact radius (depth 1-5) from a symbol. Supports summary_only mode. |
 | `get_graph_stats` | Total nodes and edges in the graph |
 | `get_index_meta` | Graph build metadata — gen, commit hash, classifier version, timestamp. Verify graph freshness. |
-| `get_symbols_in_file` | List all symbols defined in a file. Resolve diff file paths to exact symbols. |
+| `get_symbols_in_file` | List all symbols defined in a file. Resolve diff file paths to exact symbols. Multi-repo: pass `repo` when the path exists in several repos |
 | `submit_search_feedback` | After using semantic_search — rate results +1 (helpful), -1 (not helpful), or query-level (no symbol) |
 | `submit_ai_feedback` | After completing PR review — submit full analysis summary (tools called, results used, expected, rating, suggestions) |
 | `get_reinforcement_stats` | See which symbols are boosted/penalized from past feedback |
@@ -52,7 +52,7 @@ All tools are read-only. They cannot modify the index, run code, or access files
 ## PR Review Workflow
 
 1. **Verify graph freshness**: Call `get_index_meta` to confirm the graph is up-to-date.
-2. **Analyze diff**: Call `analyze_pr_diff` with the full diff text — classifies change types and gets blast radius.
+2. **Analyze diff**: Call `analyze_pr_diff` with the full diff text — classifies change types and gets blast radius. On a multi-repo server (`get_index_meta` lists `repos`) pass `repo=<name>` for the repository the PR targets; if omitted it is inferred from the diff's paths, and an ambiguous diff returns an error with a hint.
 3. **Filter by impact**: Use `get_blast_radius` with `usage_modes_filter=["pattern_match", "construction"]` to find only callers that would break.
 4. **Traverse**: If significant, call `traverse_graph` with `depth=2` and `summary_only=true` for compact blast radius size.
 5. **File lookup**: Use `get_symbols_in_file` to resolve diff file paths to exact symbols.
@@ -122,5 +122,6 @@ Shows how many symbols are boosted/penalized from accumulated feedback.
 
 - The MCP server is **stateless** — no session required. You can call `tools/list` and `tools/call` directly.
 - The graph indexes a Rust codebase by default. Python, Java, and TypeScript/React are opt-in via `CODEGRAPH_LANGUAGES` (see `docs/languages.md`). Symbol IDs use `::` paths in every language — `crates::catalog::client::CatalogClient` (rust), `acme.billing.service::BillingService::charge` (python), `com.acme.billing::InvoiceService::total` (java), `src/components/Button::Button` (typescript).; `get_blast_radius(usage_modes_filter=["jsx_render"])` lists what renders a React component.
+- **Multi-repo servers** (`CODEGRAPH_REPOS`, see `docs/operations.md#multiple-repositories`): symbol ids are `<repo>//<id>` (e.g. `web//src/components/Button::Button`, `api//app.api.users::get_user`) and results carry a `repo` field. `search`/`search_symbols*`/`semantic_search`/`find_hotspots`/`find_dead_code`/`find_cycles` accept an optional `repo` filter; `get_symbols_in_file` and `analyze_pr_diff` take `repo` when a path is ambiguous. Edges cross repos only through HTTP route links (frontend `fetch` -> backend route), so `get_blast_radius` on a backend handler shows its frontend callers. `get_index_meta.repos` reports per-repo freshness.
 - All 32 tools are available at `http://<host-ip>:8002/mcp` via MCP JSON-RPC.
 - The feedback API is at `http://<host-ip>:8000/api/feedback/`.

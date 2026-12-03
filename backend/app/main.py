@@ -44,11 +44,19 @@ async def lifespan(app: FastAPI):
     from app.security.crypto import check_boot
 
     check_boot()
-    if settings.codebase_root_path:
+    # CODEGRAPH_REPOS: a malformed list refuses to start (raises here) rather
+    # than indexing the wrong thing; every repo's checkout is a git
+    # safe.directory (mounted read-only, owned by the host user).
+    from app.core.repos import configured_repos, is_multi_repo
+
+    repo_dirs = [r.path for r in configured_repos() if r.path] if is_multi_repo() else (
+        [settings.codebase_root_path] if settings.codebase_root_path else []
+    )
+    for repo_dir in repo_dirs:
         import subprocess
         try:
             subprocess.run(
-                ["git", "config", "--global", "--add", "safe.directory", settings.codebase_root_path],
+                ["git", "config", "--global", "--add", "safe.directory", repo_dir],
                 capture_output=True,
                 check=False,
                 timeout=5,
@@ -62,8 +70,8 @@ async def lifespan(app: FastAPI):
         # startup index/replay, the reinforcement agent and the job queue.
         # This process only serves and follows the active-build pointer.
         logger.info("INDEXER_MODE=external — index writes run in the indexer process; following the active-build pointer")
-    elif settings.index_on_startup and settings.codebase_root_path:
-        logger.info("Auto-indexing repository on startup: %s", settings.codebase_root_path)
+    elif settings.index_on_startup and (settings.codebase_root_path or is_multi_repo()):
+        logger.info("Auto-indexing repository on startup: %s", ", ".join(repo_dirs) or settings.codebase_root_path)
         import asyncio
         asyncio.get_running_loop().run_in_executor(None, index_rust_repository, None)
     elif settings.index_replay_on_startup:

@@ -46,5 +46,51 @@ class StatusFileTests(unittest.TestCase):
             self.assertEqual(calls, [1])
 
 
+
+class ClientKeyExpiryGaugeTests(unittest.TestCase):
+    def setUp(self):
+        import app.core.client_tokens as ct
+
+        ct._memory_repo = None
+        self.addCleanup(setattr, ct, "_memory_repo", None)
+
+    def test_counts_active_keys_expiring_within_7_days(self):
+        from app.core import client_tokens as ct
+        from app.core.prom_metrics import CLIENT_KEYS_EXPIRING_7D
+
+        soon = ct.create_user_key("a", "a@example.com", ttl_days=3)
+        ct.create_user_key("b", "b@example.com", ttl_days=30)
+        ct.create_user_key("c", "c@example.com", ttl_days=0)  # never expires
+        revoked = ct.create_user_key("d", "d@example.com", ttl_days=2)
+        ct.revoke_user_key(revoked["id"])
+        ops_gauges._refresh_client_keys()
+        self.assertEqual(CLIENT_KEYS_EXPIRING_7D._value.get(), 1)
+        ct.set_user_key_expiry(soon["id"], 60)
+        ops_gauges._refresh_client_keys()
+        self.assertEqual(CLIENT_KEYS_EXPIRING_7D._value.get(), 0)
+
+    def test_refresh_includes_client_keys_and_alert_rule_exists(self):
+        calls = []
+        with mock.patch.object(ops_gauges, "_refresh_backups", lambda: None), \
+             mock.patch.object(ops_gauges, "_refresh_index", lambda: None), \
+             mock.patch.object(ops_gauges, "_refresh_encryption", lambda now: None), \
+             mock.patch.object(ops_gauges, "_refresh_client_keys", lambda: calls.append(1)), \
+             mock.patch.object(ops_gauges, "_last_refresh", 0.0):
+            ops_gauges.refresh(now=5000.0)
+        self.assertEqual(calls, [1])
+        from pathlib import Path
+
+        candidates = [
+            Path(__file__).resolve().parents[3] / "monitoring/grafana/provisioning/alerting/rules.yml",
+            Path("/app/monitoring/grafana/provisioning/alerting/rules.yml"),
+        ]
+        rules = next((p for p in candidates if p.exists()), None)
+        if rules is None:
+            self.skipTest("monitoring/ not mounted")
+        text = rules.read_text()
+        self.assertIn("uid: client-keys-expiring", text)
+        self.assertIn('expr: "max(client_keys_expiring_7d)"', text)
+
+
 if __name__ == "__main__":
     unittest.main()

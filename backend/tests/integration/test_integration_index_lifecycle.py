@@ -308,3 +308,54 @@ class SnapshotRoundTripTest(IntegrationTestCase):
         self.assertEqual(radius.upstream_modes.get("shapes::fetch_render"), ["http_route", "route:GET /render"])
         self.assertNotIn("shapes::draw", radius.upstream_modes, "a plain call carries no modes")
         self.assertEqual(index_control_store.read_pointer().neo4j_gen, gen)
+
+
+class MultiRepoTest(IntegrationTestCase):
+    """CODEGRAPH_REPOS with two repos holding the SAME files: one gen, ids
+    '<repo>//<id>', repo on every Neo4j node / Weaviate object / Postgres row,
+    per-repo commits on the snapshot."""
+
+    def test_two_repos_one_gen_with_repo_properties(self) -> None:
+        import json
+
+        from _itest import neo4j_rows
+
+        from app.core import repos
+        from app.core.config import settings
+
+        alpha, beta = FixtureRepo(RUST_V1), FixtureRepo(RUST_V1)
+        self.mp.setattr(settings, "codegraph_repos", json.dumps([
+            {"name": "alpha", "path": str(alpha.path)}, {"name": "beta", "path": str(beta.path)},
+        ]))
+        repos.reset_cache()
+        self.addCleanup(repos.reset_cache)
+
+        indexing_service.index_rust_repository()
+        gen = graph_index.serving_gen()
+        symbols = graph_symbols(gen)
+        local = {name: {s.split("//", 1)[1] for s in symbols if s.startswith(f"{name}//")} for name in ("alpha", "beta")}
+        self.assertTrue(local["alpha"])
+        self.assertEqual(local["alpha"], local["beta"], "same files, same local ids, no collision")
+        self.assertFalse([s for s in symbols if "//" not in s])
+        node_repos = neo4j_rows(
+            "MATCH (n:Symbol {gen: $gen}) WHERE n.kind IS NOT NULL RETURN DISTINCT n.repo AS repo", gen=gen,
+        )
+        self.assertEqual({r["repo"] for r in node_repos}, {"alpha", "beta"})
+        for s, _rel, t, _modes in graph_edges(gen):
+            self.assertEqual(s.split("//")[0], t.split("//")[0], "only http_route links may cross repos")
+
+        rows = pg_rows(
+            "SELECT DISTINCT c.repo FROM index_code_chunks c JOIN index_snapshots s USING (snapshot_id) "
+            "WHERE s.is_active"
+        )
+        self.assertEqual({r["repo"] for r in rows}, {"alpha", "beta"})
+        snapshot = index_metadata_store.load_snapshot()
+        self.assertEqual(set(snapshot.repo_commits), {"alpha", "beta"})
+        self.assertTrue(all(len(c) == 40 for c in snapshot.repo_commits.values()))
+        self.assertEqual({c.repo for c in snapshot.chunks}, {"alpha", "beta"})
+
+        objects = weaviate_objects(index_control_store.read_pointer().weaviate_collection)
+        self.assertEqual({o["repo"] for o in objects}, {"alpha", "beta"})
+        hits = semantic_index.query_chunks("invoice", limit=10, repo="beta")
+        self.assertTrue(hits)
+        self.assertTrue(all(h.symbol_id.startswith("beta//") for h in hits))

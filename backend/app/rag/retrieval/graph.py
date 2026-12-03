@@ -201,7 +201,8 @@ class InMemoryGraphIndex:
     def has_symbol(self, symbol_id: str) -> bool:
         return symbol_id in self._upstream or symbol_id in self._downstream or symbol_id in self._used_by or symbol_id in self._uses
 
-    def search_symbols(self, query: str, limit: int = 20) -> list[dict[str, object]]:
+    def search_symbols(self, query: str, limit: int = 20, repo_prefix: str | None = None) -> list[dict[str, object]]:
+        """repo_prefix ("<repo>//", multi-repo only) restricts to one repo."""
         query_lower = query.lower()
         # separator-insensitive secondary match: 'CloseTag' must find
         # 'close_tag' — a plain substring check fails on the underscore
@@ -209,6 +210,8 @@ class InMemoryGraphIndex:
         node_ids = set(self._upstream) | set(self._downstream) | set(self._used_by) | set(self._uses)
         results: list[dict[str, object]] = []
         for sid in node_ids:
+            if repo_prefix and not sid.startswith(repo_prefix):
+                continue
             if query_lower in sid.lower() or (query_nosep and query_nosep in sid.lower().replace("_", "")):
                 meta = self._metadata.get(sid, {})
                 results.append({
@@ -443,7 +446,9 @@ class GraphIndexProxy:
     def has_symbol(self, symbol_id: str) -> bool:
         return self._active().has_symbol(symbol_id)
 
-    def search_symbols(self, query: str, limit: int = 20) -> list[dict[str, object]]:
+    def search_symbols(self, query: str, limit: int = 20, repo_prefix: str | None = None) -> list[dict[str, object]]:
+        if repo_prefix:
+            return self._active().search_symbols(query, limit=limit, repo_prefix=repo_prefix)
         return self._active().search_symbols(query, limit=limit)
 
     def close(self) -> None:

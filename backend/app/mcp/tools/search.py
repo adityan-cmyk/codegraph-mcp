@@ -8,11 +8,16 @@ import logging
 import uuid
 
 from app.core.config import settings as _settings
+from app.core.repos import annotate as _annotate_repo
+from app.core.repos import chunks_of as _chunks_of
+from app.core.repos import id_prefix as _id_prefix
+from app.core.repos import in_repo as _in_repo
 from app.mcp.tools._common import (
     _BOOST_ALPHA,
     _attach_stale_warning,
     _filter_noise,
     _is_noise_symbol,
+    _repo_filter,
 )
 from app.mcp.tools.feedback import _remember_search
 from app.rag.retrieval.graph import graph_index
@@ -21,12 +26,24 @@ from app.rag.retrieval.semantic import semantic_index
 logger = logging.getLogger(__name__)
 
 
-def search_symbols(query: str, limit: int = 20) -> dict[str, object]:
-    """Search for symbols in the graph by partial name match. Use this FIRST when you don't know the exact symbol_id — it returns matching symbol IDs that you can then pass to get_blast_radius or traverse_graph. Provide a partial name (e.g. 'CatalogClient', 'process_review', 'sync_catalog')."""
+def _graph_search(query: str, limit: int, repo: str | None) -> list[dict]:
+    """graph_index.search_symbols, restricted to one repo when several are
+    indexed (stored ids carry a '<repo>//' prefix)."""
+    prefix = _id_prefix(repo)
+    if prefix:
+        return graph_index.search_symbols(query, limit=limit, repo_prefix=prefix)
+    return graph_index.search_symbols(query, limit=limit)
+
+
+def search_symbols(query: str, limit: int = 20, repo: str = "") -> dict[str, object]:
+    """Search for symbols in the graph by partial name match. Use this FIRST when you don't know the exact symbol_id — it returns matching symbol IDs that you can then pass to get_blast_radius or traverse_graph. Provide a partial name (e.g. 'CatalogClient', 'process_review', 'sync_catalog'). Optional repo: restrict to one indexed repository (multi-repo servers; ids are then '<repo>//<id>')."""
     limit = max(1, min(limit, 50))
     if not query or not query.strip():
         return {"error": "query must be a non-empty symbol-name fragment", "query": query}
-    results = _filter_noise(graph_index.search_symbols(query, limit=max(limit * 2, 50)))[:limit]
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return {**err, "query": query}
+    results = _annotate_repo(_filter_noise(_graph_search(query, max(limit * 2, 50), repo_name))[:limit])
     return {
         "query": query,
         "matches": len(results),
@@ -34,10 +51,13 @@ def search_symbols(query: str, limit: int = 20) -> dict[str, object]:
     }
 
 
-def search_symbols_batch(queries: list[str], limit: int = 5) -> dict[str, object]:
-    """Resolve many partial names in ONE call — same per-name results as search_symbols, but one round trip instead of N. Use this whenever you have a list of names (imports from a diff, field names, call targets). Provide queries: list of partial names (e.g. ['lookup_txn', 'check_if_txn', 'find_by_ref_id']). Optional: limit per query (default 5, max 20)."""
+def search_symbols_batch(queries: list[str], limit: int = 5, repo: str = "") -> dict[str, object]:
+    """Resolve many partial names in ONE call — same per-name results as search_symbols, but one round trip instead of N. Use this whenever you have a list of names (imports from a diff, field names, call targets). Provide queries: list of partial names (e.g. ['lookup_txn', 'check_if_txn', 'find_by_ref_id']). Optional: limit per query (default 5, max 20); repo to restrict to one indexed repository."""
     if not queries or not isinstance(queries, list):
         return {"error": "queries must be a non-empty list of name fragments"}
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return err
     limit = max(1, min(int(limit or 5), 20))
     results: dict[str, list] = {}
     unresolved: list[str] = []
@@ -45,7 +65,7 @@ def search_symbols_batch(queries: list[str], limit: int = 5) -> dict[str, object
         q = str(q).strip()
         if not q:
             continue
-        hits = _filter_noise(graph_index.search_symbols(q, limit=max(limit * 2, 30)))[:limit]
+        hits = _annotate_repo(_filter_noise(_graph_search(q, max(limit * 2, 30), repo_name))[:limit])
         results[q] = hits
         if not hits:
             unresolved.append(q)
@@ -61,10 +81,17 @@ def search_symbols_batch(queries: list[str], limit: int = 5) -> dict[str, object
 # Idea 2: Enhanced search_symbols with alias map + file path + fuzzy matching
 # ============================================================================
 
-def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = True, fuzzy: bool = True) -> dict[str, object]:
-    """Enhanced symbol search with file path matching and fuzzy name resolution. Use this when search_symbols returns 0 matches — it searches file paths, short names, and partial matches. Provide a partial name or file path (e.g. 'deactivate_account', 'activity_report.rs', 'account_controller')."""
+def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = True, fuzzy: bool = True,
+                            repo: str = "") -> dict[str, object]:
+    """Enhanced symbol search with file path matching and fuzzy name resolution. Use this when search_symbols returns 0 matches — it searches file paths, short names, and partial matches. Provide a partial name or file path (e.g. 'deactivate_account', 'activity_report.rs', 'account_controller'). Optional repo: restrict to one indexed repository."""
     limit = max(1, min(limit, 50))
-    results = _filter_noise(graph_index.search_symbols(query, limit=max(limit * 2, 50)))[:limit]
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return {**err, "query": query}
+    results = _filter_noise(_graph_search(query, max(limit * 2, 50), repo_name))[:limit]
+
+    def _snapshot_chunks(snapshot) -> list:
+        return _chunks_of(snapshot.chunks, repo_name) if repo_name else snapshot.chunks
 
     # Multi-word queries ("notification sms") match nothing as a single
     # substring — try each term and intersect/rank instead.
@@ -77,7 +104,7 @@ def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = Tr
                 term_sets: list[set[str]] = []
                 for term in terms:
                     term_hits = {
-                        c.symbol_id for c in snapshot.chunks
+                        c.symbol_id for c in _snapshot_chunks(snapshot)
                         if term in c.symbol_id.lower()
                     }
                     if term_hits:
@@ -100,7 +127,7 @@ def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = Tr
             if snapshot:
                 query_lower = query.lower()
                 seen = set()
-                for chunk in snapshot.chunks:
+                for chunk in _snapshot_chunks(snapshot):
                     sid = chunk.symbol_id
                     if sid in seen or _is_noise_symbol(sid):
                         continue
@@ -125,7 +152,7 @@ def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = Tr
                 if len(results) < limit:
                     import difflib as _dl
                     shorts = {}
-                    for chunk in snapshot.chunks:
+                    for chunk in _snapshot_chunks(snapshot):
                         if not _is_noise_symbol(chunk.symbol_id) and chunk.kind not in ("module", "file_summary", "module_exports"):
                             shorts.setdefault(chunk.symbol_id.split("::")[-1].lower(), chunk.symbol_id)
                     for match in _dl.get_close_matches(query_lower, list(shorts), n=limit, cutoff=0.8):
@@ -147,7 +174,7 @@ def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = Tr
             if snapshot:
                 query_lower = query.lower().replace(".rs", "")
                 existing_sids = {r["symbol_id"] for r in results}
-                for chunk in snapshot.chunks:
+                for chunk in _snapshot_chunks(snapshot):
                     if chunk.symbol_id in existing_sids or _is_noise_symbol(chunk.symbol_id):
                         continue
                     if chunk.kind in ("module", "file_summary", "module_exports"):
@@ -175,6 +202,7 @@ def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = Tr
     if looks_like_file:
         results.sort(key=lambda r: 0 if r.get("match_type") == "file_path" else 1)
 
+    _annotate_repo(results)
     return {
         "query": query,
         "matches": len(results),
@@ -206,14 +234,19 @@ def _rerank_via_sidecar(query: str, documents: list[str], timeout: float = 4.0) 
     return None
 
 
-def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
+def semantic_search(query: str, limit: int = 10, repo: str = "") -> dict[str, object]:
+    """Search the codebase by meaning, not just by name. Use this to find all code related to a concept (e.g. 'payment validation', 'account closure logic', 'authentication flow'). Returns matching symbols with relevance scores. Includes hybrid BM25+vector search, timeout protection, and automatic fallback to graph search if Weaviate is slow. Optional repo: restrict to one indexed repository (multi-repo servers). After reviewing the results, call submit_search_feedback to indicate which results were helpful."""
     import time as _t
 
     from app.core.prom_metrics import SEMANTIC_SEARCH_LATENCY_MS
 
     _search_start = _t.monotonic()
-    """Search the codebase by meaning, not just by name. Use this to find all code related to a concept (e.g. 'payment validation', 'account closure logic', 'authentication flow'). Returns matching symbols with relevance scores. Includes hybrid BM25+vector search, timeout protection, and automatic fallback to graph search if Weaviate is slow. After reviewing the results, call submit_search_feedback to indicate which results were helpful."""
     limit = max(1, min(limit, 25))
+    repo_name, err = _repo_filter(repo)
+    if err:
+        return {**err, "query": query}
+    # single-repo mode never filters (nothing else is indexed)
+    semantic_repo = repo_name if _id_prefix(repo_name) else None
 
     try:
         from app.rag.reinforcement import feedback_store
@@ -242,8 +275,15 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
     import concurrent.futures
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(semantic_index.query_chunks, expanded_query, limit * 2)
+            # limit by keyword: the in-memory backend's is keyword-only
+            if semantic_repo:
+                future = executor.submit(semantic_index.query_chunks, expanded_query, limit=limit * 2,
+                                         repo=semantic_repo)
+            else:
+                future = executor.submit(semantic_index.query_chunks, expanded_query, limit=limit * 2)
             matches = future.result(timeout=30)
+            if semantic_repo:  # belt and braces: objects written before the repo property
+                matches = [m for m in matches if _in_repo(m.symbol_id, semantic_repo)]
     except concurrent.futures.TimeoutError:
         timed_out = True
         logger.warning("Semantic search timed out for query: %s — falling back to graph search", query[:60])
@@ -252,14 +292,14 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
         logger.warning("Semantic search failed for query: %s — falling back to graph search", query[:60])
 
     if timed_out or not matches:
-        graph_results = graph_index.search_symbols(query, limit=limit)
+        graph_results = _graph_search(query, limit, semantic_repo)
         return _attach_stale_warning({
             "query": query,
             "query_id": uuid.uuid4().hex[:12],
             "matches": len(graph_results),
             "timed_out": timed_out,
             "fallback_used": "graph_search",
-            "results": [
+            "results": _annotate_repo([
                 {
                     "symbol_id": r["symbol_id"],
                     "score": 0.0,
@@ -267,7 +307,7 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
                     "file_path": r.get("file_path", ""),
                 }
                 for r in graph_results
-            ],
+            ]),
         })
 
     reranked = []
@@ -339,7 +379,7 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
             "all top scores sit at the scoring floor (~0.5) — the index likely has nothing "
             "for this query; treat these results as unranked filler, not matches"
         ) if low_relevance else None,
-        "results": [
+        "results": _annotate_repo([
             {
                 "symbol_id": m.symbol_id,
                 "score": round(adj, 4),
@@ -349,7 +389,7 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
                 "content_preview": m.content[:300],
             }
             for m, adj, boost in reranked
-        ],
+        ]),
     })
     return response
 
@@ -362,17 +402,19 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
 _SEARCH_MODES = ("name", "batch", "fuzzy", "semantic")
 
 
-def search(query: str = "", mode: str = "name", queries: list[str] | None = None, limit: int | None = None) -> dict[str, object]:
-    """Consolidated symbol search — one tool, four modes; each mode returns exactly what its dedicated tool returns. mode='name' (default): partial-name match, same as search_symbols — USE FIRST when you don't know the exact symbol_id. mode='batch': resolve many names in one call via 'queries' (list), same as search_symbols_batch. mode='fuzzy': file paths, short names, multi-term and typo-tolerant matching when 'name' returns 0, same as search_symbols_enhanced. mode='semantic': find code by meaning with hybrid BM25+vector search, same as semantic_search. 'limit' defaults to the dedicated tool's default (name/fuzzy 20, batch 5, semantic 10). Read-only, safe to call anytime."""
+def search(query: str = "", mode: str = "name", queries: list[str] | None = None, limit: int | None = None,
+           repo: str = "") -> dict[str, object]:
+    """Consolidated symbol search — one tool, four modes; each mode returns exactly what its dedicated tool returns. mode='name' (default): partial-name match, same as search_symbols — USE FIRST when you don't know the exact symbol_id. mode='batch': resolve many names in one call via 'queries' (list), same as search_symbols_batch. mode='fuzzy': file paths, short names, multi-term and typo-tolerant matching when 'name' returns 0, same as search_symbols_enhanced. mode='semantic': find code by meaning with hybrid BM25+vector search, same as semantic_search. 'limit' defaults to the dedicated tool's default (name/fuzzy 20, batch 5, semantic 10). Optional 'repo' restricts any mode to one indexed repository (multi-repo servers). Read-only, safe to call anytime."""
     if mode not in _SEARCH_MODES:
         return {"error": f"unknown mode '{mode}' — expected one of: {', '.join(_SEARCH_MODES)}", "mode": mode}
+    extra = {"repo": repo} if repo else {}
     if mode == "batch":
         names = queries if queries else ([query] if query else [])
-        return search_symbols_batch(names, limit=5 if limit is None else limit)
+        return search_symbols_batch(names, limit=5 if limit is None else limit, **extra)
     if queries:
         return {"error": "'queries' is only valid with mode='batch' — pass 'query' for this mode", "mode": mode}
     if mode == "fuzzy":
-        return search_symbols_enhanced(query, limit=20 if limit is None else limit)
+        return search_symbols_enhanced(query, limit=20 if limit is None else limit, **extra)
     if mode == "semantic":
-        return semantic_search(query, limit=10 if limit is None else limit)
-    return search_symbols(query, limit=20 if limit is None else limit)
+        return semantic_search(query, limit=10 if limit is None else limit, **extra)
+    return search_symbols(query, limit=20 if limit is None else limit, **extra)

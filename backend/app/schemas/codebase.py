@@ -1,7 +1,7 @@
 from datetime import datetime
 import hashlib
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 # Synthetic enrichment chunks — indexed for semantic search but never graph
 # nodes. The symbol-set hash counts only graph-eligible symbols so the
@@ -29,6 +29,19 @@ def is_graph_eligible(symbol_or_chunk) -> bool:
     return True
 
 
+class _RepoTagged(BaseModel):
+    """`repo` is serialized only when set (multi-repo): single-repo dumps
+    stay byte-for-byte what they were before the field existed (pinned by
+    tests/unit/test_languages_rust_regression.py)."""
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_repo(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("repo"):
+            data.pop("repo", None)
+        return data
+
+
 def compute_symbol_set_hash(symbols) -> str:
     """sha256 over sorted unique symbol_ids — accepts chunks or plain ids.
 
@@ -45,7 +58,7 @@ def compute_symbol_set_hash(symbols) -> str:
     return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
 
 
-class CodeChunk(BaseModel):
+class CodeChunk(_RepoTagged):
     symbol_id: str
     file_path: str
     language: str = "rust"
@@ -60,6 +73,10 @@ class CodeChunk(BaseModel):
     # "pub" | "pub_crate" | "private" — a private fn's blast radius is
     # contained by its module; a pub one's is not. Weighted into risk.
     visibility: str = "private"
+    # Indexed repository (CODEGRAPH_REPOS name). "" = the implicit/only
+    # repo (single-repo mode keeps chunks exactly as before); stores resolve
+    # it with app.core.repos.chunk_repo. File paths stay repo-relative.
+    repo: str = ""
 
 
 class SemanticMatch(BaseModel):
@@ -84,11 +101,14 @@ class GraphNeighborhood(BaseModel):
     downstream_modes: dict[str, list[str]] = Field(default_factory=dict)
 
 
-class GraphEdge(BaseModel):
+class GraphEdge(_RepoTagged):
     source_symbol_id: str
     target_symbol_id: str
     relation: str = "calls"
     usage_modes: list[str] = Field(default_factory=list)
+    # repo of the SOURCE symbol ("" = the implicit/only repo). Edges cross
+    # repos only through http_route links.
+    repo: str = ""
 
 
 class IndexingResult(BaseModel):
@@ -138,3 +158,7 @@ class IndexSnapshot(BaseModel):
     symbol_set_hash: str = ""
     chunks: list[CodeChunk] = Field(default_factory=list)
     graph_edges: list[GraphEdge] = Field(default_factory=list)
+    # Multi-repo: {repo name: last indexed commit}. Empty in single-repo
+    # mode, where last_indexed_commit is the (only) repo's commit; with
+    # several repos last_indexed_commit mirrors the first repo's.
+    repo_commits: dict[str, str] = Field(default_factory=dict)

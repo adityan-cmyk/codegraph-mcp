@@ -83,7 +83,12 @@ _CAPABILITIES = {"tools": {"listChanged": True}, "prompts": {"listChanged": Fals
 #        an `overlay` section, existing fields unchanged)
 # 1.6.0: find_route_consumers (cross-language HTTP client -> route handler
 #        links; CALLS edges with usage mode http_route)
-TOOL_SCHEMA_VERSION = "1.6.0"
+# 1.7.0: multi-repo (CODEGRAPH_REPOS): optional `repo` argument on search*,
+#        semantic_search, find_hotspots, find_dead_code, find_cycles,
+#        get_symbols_in_file, analyze_pr_diff, get_crate_graph; additive
+#        `repo` fields and get_index_meta.repos (multi-repo servers only —
+#        single-repo outputs unchanged)
+TOOL_SCHEMA_VERSION = "1.7.0"
 
 _PR_REVIEW_PROMPT = """You are reviewing a pull request against the indexed codebase (Rust by default; Python, Java, and TypeScript/React when enabled via CODEGRAPH_LANGUAGES) using the oncall-graph MCP tools. Work through this sequence and report findings with file:line references:
 
@@ -150,6 +155,10 @@ _TOOLS: dict[str, Any] = {
                     "type": "integer",
                     "description": "Max results (per name in batch mode). Defaults to the mode's dedicated tool default: name/fuzzy 20, batch 5, semantic 10",
                     "minimum": 1,
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: restrict to one indexed repository (multi-repo servers, CODEGRAPH_REPOS; ids are then '<repo>//<id>'). '' = all repos",
                 },
             },
             "required": [],
@@ -287,6 +296,10 @@ _TOOLS: dict[str, Any] = {
                     "minimum": 1,
                     "maximum": 50,
                 },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: restrict to one indexed repository (multi-repo servers, CODEGRAPH_REPOS; ids are then '<repo>//<id>'). '' = all repos",
+                },
             },
             "required": ["query"],
         },
@@ -308,6 +321,10 @@ _TOOLS: dict[str, Any] = {
                     "default": 5,
                     "minimum": 1,
                     "maximum": 20,
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: restrict to one indexed repository (multi-repo servers, CODEGRAPH_REPOS; ids are then '<repo>//<id>'). '' = all repos",
                 },
             },
             "required": ["queries"],
@@ -448,6 +465,10 @@ _TOOLS: dict[str, Any] = {
                     "minimum": 1,
                     "maximum": 25,
                 },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: restrict to one indexed repository (multi-repo servers, CODEGRAPH_REPOS; ids are then '<repo>//<id>'). '' = all repos",
+                },
             },
             "required": ["query"],
         },
@@ -586,6 +607,7 @@ _TOOLS: dict[str, Any] = {
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50},
                 "search_files": {"type": "boolean", "default": True, "description": "Also search file paths"},
                 "fuzzy": {"type": "boolean", "default": True, "description": "Enable fuzzy name matching"},
+                "repo": {"type": "string", "description": "Optional: restrict to one indexed repository (multi-repo servers). '' = all repos"},
             },
             "required": ["query"],
         },
@@ -600,6 +622,7 @@ _TOOLS: dict[str, Any] = {
                 "max_symbols": {"type": "integer", "default": 10, "minimum": 1, "maximum": 30},
                 "pr_mode": {"type": "boolean", "default": True, "description": "Classify removed/added/renamed/modified and resolve removed+renamed against master"},
                 "overlay": {"type": "boolean", "default": True, "description": "Rebuild post-PR files in memory (checkout + diff) to find added/removed symbols, signature changes, and NEW callers the PR introduces"},
+                "repo": {"type": "string", "description": "Repository the diff belongs to (multi-repo servers). Omitted: inferred from the diff's paths; an ambiguous diff is an error with a hint"},
             },
             "required": ["diff_text"],
         },
@@ -633,6 +656,10 @@ _TOOLS: dict[str, Any] = {
                 "file_path": {
                     "type": "string",
                     "description": "File path like 'crates/common/src/redis/wrapper.rs'",
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Repository the file belongs to (multi-repo servers). Required only when the same path exists in several repos; otherwise inferred",
                 },
             },
             "required": ["file_path"],
@@ -734,6 +761,10 @@ _TOOLS: dict[str, Any] = {
                     "enum": ["", "rust", "python", "java", "typescript"],
                     "description": "Optional: manifest graph to read — rust (Cargo, default), python (pyproject/setup.cfg), java (Maven/Gradle), typescript (package.json workspaces)",
                 },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: repository whose manifests to read (multi-repo servers; default: the first configured repo)",
+                },
             },
             "required": [],
         },
@@ -751,6 +782,10 @@ _TOOLS: dict[str, Any] = {
                 "limit": {
                     "type": "integer",
                     "description": "Max cycles to return (default 10, max 30)",
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: only modules of one indexed repository (multi-repo servers)",
                 },
             },
             "required": [],
@@ -777,6 +812,10 @@ _TOOLS: dict[str, Any] = {
                 "module_prefix": {
                     "type": "string",
                     "description": "Scope to a module prefix, e.g. 'crates::wallet'",
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: one indexed repository's git history and symbols (multi-repo servers); '' = every repo, each hotspot tagged with its repo",
                 },
             },
             "required": [],
@@ -821,6 +860,10 @@ _TOOLS: dict[str, Any] = {
                 "module_prefix": {
                     "type": "string",
                     "description": "Scope to a module prefix, e.g. 'crates::wallet'",
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Optional: one indexed repository (multi-repo servers); module_prefix is then relative to it",
                 },
             },
             "required": [],
@@ -954,6 +997,8 @@ _DIRECTORY = {
                 "uses": "string[] — types this symbol uses",
                 "used_by_modes": "object — {symbol_id: [usage_modes]} per used_by edge",
                 "uses_modes": "object — {symbol_id: [usage_modes]} per uses edge",
+                "upstream_modes": "object — {caller: [usage_modes]} for CALLS edges that carry modes (cross-language HTTP links: ['http_route', 'route:GET /api/users/{}']); plain calls are absent",
+                "downstream_modes": "object — {callee: [usage_modes]} for mode-carrying CALLS edges (http_route links to route handlers)",
                 "usage_mode_summary": "object — {mode: count} across all edges",
                 "total_connections": "int",
                 "risk_score": "string — low|medium|high|critical",
@@ -1022,7 +1067,7 @@ _DIRECTORY = {
                 "symbols_visited": "int — number of neighborhoods returned (max 50)",
                 "total_reachable_symbols": "int — unique symbols across all neighborhoods",
                 "truncated": "bool — whether neighborhoods were capped at 50",
-                "neighborhoods": "GraphNeighborhood[] — same shape as get_blast_radius output per symbol (omitted if summary_only=true)",
+                "neighborhoods": "GraphNeighborhood[] — per symbol: upstream/downstream/used_by/uses plus used_by_modes, uses_modes, upstream_modes and downstream_modes ({neighbor: [usage_modes]}, restricted to the neighbors returned; upstream_modes/downstream_modes list only mode-carrying CALLS edges, e.g. http_route links) (omitted if summary_only=true)",
                 "summary": "array — [{hop, symbol_id, upstream_count, downstream_count, used_by_count, uses_count}] (only if summary_only=true)",
             },
         },
@@ -1165,8 +1210,8 @@ _DIRECTORY = {
                 "symbol_id": "string",
                 "risk_score": "string — low|medium|high|critical",
                 "risk_factors": "object — {score, total_connections, upstream_callers, downstream_callees, formula, reasons[]}",
-                "upstream": [{"symbol_id": "string", "confidence": "string — high|medium|low", "edge_type": "calls"}],
-                "downstream": [{"symbol_id": "string", "confidence": "string — high|medium|low", "edge_type": "calls"}],
+                "upstream": [{"symbol_id": "string", "confidence": "string — high|medium|low", "edge_type": "calls", "via": "string — scip|regex", "usage_modes": "string[] — only on mode-carrying CALLS edges (from upstream_modes), e.g. ['http_route', 'route:GET /api/users/{}']"}],
+                "downstream": [{"symbol_id": "string", "confidence": "string — high|medium|low", "edge_type": "calls", "via": "string — scip|regex", "usage_modes": "string[] — only on mode-carrying CALLS edges (from downstream_modes)"}],
                 "used_by": [{"symbol_id": "string", "confidence": "string — high|medium|low", "edge_type": "type_reference", "usage_modes": "string[] — pattern_match|construction|field_declaration|trait_impl|type_param|import|type_reference"}],
                 "uses": [{"symbol_id": "string", "confidence": "string — high|medium|low", "edge_type": "type_reference", "usage_modes": "string[]"}],
                 "total_connections": "int",

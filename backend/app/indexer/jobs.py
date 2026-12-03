@@ -90,7 +90,8 @@ def run_job(job: IndexJob) -> dict:
     if job.kind == "incremental_ingest":
         from app.rag.ingestion.git_ingestor import ingest_incremental
 
-        result = ingest_incremental(args.get("repository_path"))
+        result = (ingest_incremental(args.get("repository_path"), repo=args["repo"]) if args.get("repo")
+                  else ingest_incremental(args.get("repository_path")))
         if isinstance(result, dict) and result.get("status") == "error":
             raise RuntimeError(str(result.get("error")))
         return _result_dict(result)
