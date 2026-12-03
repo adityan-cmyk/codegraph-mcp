@@ -192,6 +192,28 @@ Runbooks, indexing internals, API endpoints, environment variables, backups, and
 
 Security posture, bearer-token access control, rate limiting, and admin surfaces: **[docs/security.md](docs/security.md)**.
 
+### Before you deploy
+
+1. **Regenerate the lock file.** Run `./scripts/lock-requirements.sh` somewhere Docker is allowed and commit the result. Until then the image still installs CUDA torch and has no tree-sitter, so Python, Java and TypeScript indexing won't work, and CI's lock check fails.
+2. **Set the new secrets in `.env`:**
+   - `ENCRYPTION_KEYS` / `ENCRYPTION_ACTIVE_KEY`
+   - `BLIND_INDEX_KEYS` / `BLIND_INDEX_ACTIVE_KEY`
+   - `REDIS_PASSWORD`, `WEAVIATE_API_KEY`
+   - `BACKUP_AGE_RECIPIENTS`
+   - the auth tokens
+
+   Outside local mode, the services refuse to start without the required ones. [docs/encryption.md](docs/encryption.md) shows how to generate them.
+3. **Encrypt the server's disk.** It protects the Weaviate and Neo4j data, which can't be encrypted inside the app.
+4. **Set up off-host backups if you want them:** install rclone on the host, run `rclone config` once, and set `BACKUP_OFFSITE_REMOTE`.
+5. **For alert emails:** set `GF_SMTP_ENABLED=true` and `GRAFANA_ALERT_EMAILS`, then copy `monitoring/grafana/provisioning/alerting/contactpoints.yml.example` to `contactpoints.yml`.
+6. **Keep `.env.example` in sync** with the variables above.
+
+### Defaults worth knowing
+
+- **Indexer:** it stays inside the backend process unless you set `INDEXER_MODE=external` and `COMPOSE_PROFILES=indexer`.
+- **Eval check:** on by default, so a full build's switch-over waits for embedding to finish. `EVAL_GATE_ENABLED=false` restores the old timing.
+- **Multi-repo:** switching from one repo to several triggers a full reindex, and feedback boosts saved under the old symbol ids stop matching.
+
 ---
 
 ## License
