@@ -46,6 +46,102 @@ jobs:
       - run: docker build -f backend/Dockerfile -t on-call-assistance-backend:latest .
       - run: ./scripts/run-tests.sh tests/unit -q
 
+  # Integration suite (backend/tests/integration) against REAL but throwaway
+  # Postgres/Redis/Neo4j/Weaviate service containers. The tests wipe every
+  # backend between cases, so they are fenced in (see the suite's conftest):
+  #   - opt-ins CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS=1 + CODEGRAPH_INTEGRATION_EPHEMERAL=1
+  #   - CI=true and every backend host must be its service hostname
+  #   - the backends must look fresh at session start
+  # and pytest runs in the backend image on an --internal docker network that
+  # holds ONLY these service containers: no route to anything else, no egress.
+  # Services publish no ports. Credentials are per-run throwaways.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: itest
+          POSTGRES_PASSWORD: itest-${{ github.run_id }}-throwaway
+          POSTGRES_DB: oncall
+        options: >-
+          --health-cmd "pg_isready -U itest -d oncall"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      neo4j:
+        image: neo4j:5
+        env:
+          NEO4J_AUTH: neo4j/itest-${{ github.run_id }}-throwaway
+          NEO4J_server_memory_heap_max__size: 1G
+        options: >-
+          --health-cmd "wget -qO- http://localhost:7474 || exit 1"
+          --health-interval 10s --health-timeout 5s --health-retries 30
+          --health-start-period 30s
+      weaviate:
+        # same pin as docker-compose.yml
+        image: semitechnologies/weaviate:1.32.0
+        env:
+          QUERY_DEFAULTS_LIMIT: "25"
+          AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+          PERSISTENCE_DATA_PATH: /var/lib/weaviate
+          DEFAULT_VECTORIZER_MODULE: none
+          CLUSTER_GOSSIP_BIND_PORT: "7100"
+          CLUSTER_DATA_BIND_PORT: "7101"
+          CLUSTER_JOIN: ""
+        options: >-
+          --health-cmd "wget -qO- http://localhost:8080/v1/.well-known/ready || exit 1"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Rebuilt rather than shipped from `test` via docker save/load: the
+      # image (torch + baked embedding model) is several GB, and an artifact
+      # round trip is slower than the cached-layer rebuild.
+      - run: docker build -f backend/Dockerfile -t on-call-assistance-backend:itest .
+      - name: Internal network with only the service containers
+        env:
+          PG_ID: ${{ job.services.postgres.id }}
+          REDIS_ID: ${{ job.services.redis.id }}
+          NEO4J_ID: ${{ job.services.neo4j.id }}
+          WEAVIATE_ID: ${{ job.services.weaviate.id }}
+        run: |
+          docker network create --internal codegraph-itest
+          docker network connect --alias postgres codegraph-itest "$PG_ID"
+          docker network connect --alias redis codegraph-itest "$REDIS_ID"
+          docker network connect --alias neo4j codegraph-itest "$NEO4J_ID"
+          docker network connect --alias weaviate codegraph-itest "$WEAVIATE_ID"
+      - name: Integration tests
+        env:
+          ITEST_PASSWORD: itest-${{ github.run_id }}-throwaway
+        run: |
+          docker run --rm --network codegraph-itest \
+            -v "$PWD/backend/app:/app/app:ro" \
+            -v "$PWD/backend/tests:/app/tests:ro" \
+            -e CI \
+            -e ENVIRONMENT=local \
+            -e CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS=1 \
+            -e CODEGRAPH_INTEGRATION_EPHEMERAL=1 \
+            -e SEMANTIC_INDEX_BACKEND=weaviate \
+            -e GRAPH_INDEX_BACKEND=neo4j \
+            -e INDEX_METADATA_BACKEND=postgres \
+            -e CLIENT_TOKENS_BACKEND=memory \
+            -e POSTGRES_DSN="postgresql://itest:${ITEST_PASSWORD}@postgres:5432/oncall" \
+            -e REDIS_URL=redis://redis:6379/0 \
+            -e NEO4J_URI=bolt://neo4j:7687 \
+            -e NEO4J_USERNAME=neo4j \
+            -e NEO4J_PASSWORD="$ITEST_PASSWORD" \
+            -e WEAVIATE_URL=http://weaviate:8080 \
+            -e HF_HOME=/app/.cache/huggingface \
+            -e HF_HUB_OFFLINE=1 \
+            -e TRANSFORMERS_OFFLINE=1 \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            on-call-assistance-backend:itest \
+            python -m pytest -p no:cacheprovider tests/integration -m integration -v -rs
+
   # --- supply chain ---------------------------------------------------------
   # Third-party actions are pinned by commit SHA (resolved from the release
   # tag via the GitHub API; tag in the trailing comment). Renovate
@@ -103,7 +199,7 @@ jobs:
   #   --certificate-oidc-issuer https://token.actions.githubusercontent.com
   sign-image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.SIGN_IMAGES == 'true'
-    needs: [lint, lock-check, test, image-scan, pip-audit]
+    needs: [lint, lock-check, test, integration, image-scan, pip-audit]
     runs-on: ubuntu-latest
     permissions:
       contents: read
