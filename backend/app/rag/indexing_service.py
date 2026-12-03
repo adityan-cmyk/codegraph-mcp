@@ -8,7 +8,7 @@ import time
 
 from app.core.index_store import index_metadata_store
 from app.core.config import ROOT_DIR, settings
-from app.rag.ingestion.tree_sitter import extract_rust_chunks, generate_file_summary_chunk, generate_module_exports_chunk, DERIVE_TRAIT_NAMES, _extract_use_statements
+from app.rag.ingestion.tree_sitter import DERIVE_TRAIT_NAMES, _extract_use_statements
 from app.rag.retrieval.graph import graph_index
 from app.rag.retrieval.semantic import semantic_index
 from app.schemas.codebase import (
@@ -287,24 +287,56 @@ def _discover_sql_files(repository_path: Path) -> list[Path]:
     return unique
 
 
-def _extract_chunks_for_file(relative_path: str, source: str) -> tuple[list[CodeChunk], list[GraphEdge]]:
-    """Per-file extraction dispatcher — Rust via tree-sitter, SQL via
-    sql_schema (tables, columns, migration blocks). Returns (chunks, edges):
-    edges are extractor-declared relations (migration touches table, column
-    belongs to table) — call/type edges are computed separately."""
+def _discover_source_files(repository_path: Path, adapters: list | None = None) -> list[Path]:
+    """Source files of every enabled language (CODEGRAPH_LANGUAGES). With the
+    default rust-only setting this is exactly _discover_rust_files."""
+    from app.rag.languages import enabled_adapters
+
+    adapters = adapters if adapters is not None else enabled_adapters(repository_path)
+    if [a.name for a in adapters] == ["rust"]:
+        return _discover_rust_files(repository_path)
+    found: set[Path] = set()
+    for adapter in adapters:
+        found.update(adapter.discover(repository_path))
+    return sorted(found)
+
+
+def _extract_file(relative_path: str, source: str, adapters: list | None = None):
+    """Per-file extraction dispatcher -> FileExtraction. SQL via sql_schema
+    (tables, columns, migration blocks); source files via the language
+    adapter for their extension (Rust: the regex extractor in
+    ingestion/tree_sitter.py, unchanged). `edges` are extractor-declared
+    relations; `refs` (tree-sitter languages only) are resolved into
+    call/type edges once every file is extracted."""
+    from app.rag.languages import FileExtraction, adapter_for_path, get_adapter
+
     if relative_path.endswith(".sql"):
         from app.rag.ingestion.sql_schema import extract_sql_chunks
 
-        return extract_sql_chunks(relative_path, source)
+        chunks, edges = extract_sql_chunks(relative_path, source)
+        return FileExtraction(chunks=chunks, edges=edges, refs=None)
 
-    chunks = extract_rust_chunks(relative_path, source)
-    file_summary = generate_file_summary_chunk(relative_path, source, chunks)
-    if file_summary:
-        chunks.append(file_summary)
-    module_exports = generate_module_exports_chunk(relative_path, source)
-    if module_exports:
-        chunks.append(module_exports)
-    return chunks, []
+    adapter = adapter_for_path(relative_path, adapters) or get_adapter("rust")
+    return adapter.extract(relative_path, source)
+
+
+def _extract_chunks_for_file(relative_path: str, source: str) -> tuple[list[CodeChunk], list[GraphEdge]]:
+    """(chunks, extractor-declared edges) for one file — see _extract_file."""
+    result = _extract_file(relative_path, source)
+    return result.chunks, result.edges
+
+
+def _language_edges(extractions: dict, all_chunks: list[CodeChunk]) -> list[GraphEdge]:
+    """CALLS/USES edges for tree-sitter-language files (refs resolved against
+    the full symbol universe). Empty for rust-only repos."""
+    if not extractions:
+        return []
+    from app.rag.languages import get_adapter
+    from app.rag.languages.resolve import resolve_edges
+
+    langs = {c.language for fx in extractions.values() for c in fx.chunks}
+    adapters = {lang: get_adapter(lang) for lang in langs if lang not in ("rust", "sql")}
+    return resolve_edges(extractions, all_chunks, adapters)
 
 
 def _build_directory_tree(repository_path: Path, max_depth: int = 3) -> str:
@@ -403,6 +435,16 @@ def _chunk_graph_metadata(chunk: CodeChunk) -> dict:
         "module": chunk.file_path.removesuffix(".rs").replace("/", "::"),
         "is_test": chunk.is_test,
         "visibility": chunk.visibility,
+    } if chunk.language in ("rust", "sql") else {
+        "kind": chunk.kind,
+        "file_path": chunk.file_path,
+        "start_line": chunk.start_line,
+        "end_line": chunk.end_line,
+        # adapter ids are '<module>::<Name>...' with no '::' inside the module
+        "module": chunk.symbol_id.split("::", 1)[0],
+        "is_test": chunk.is_test,
+        "visibility": chunk.visibility,
+        "language": chunk.language,
     }
 
 
@@ -692,8 +734,11 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
 
         # The gens to retire, fixed NOW while the rebuild mutex is held. The
         # cleanup thread runs after release; deleting "everything but mine"
-        # there could take out the NEXT build's in-flight gen.
-        old_gens = [g for g in new_graph.list_gens() if g != new_gen]
+        # there could take out the NEXT build's in-flight gen. The gen being
+        # replaced (N-1) is RETAINED until the next successful build so
+        # rollback_last_build can restore it.
+        prev_gen = graph_index.serving_gen()
+        old_gens = _gens_to_retire(new_graph.list_gens(), new_gen=new_gen, prev_gen=prev_gen)
     except Exception as exc:
         _abort_graph_build(new_graph, build_id, exc)
         raise
@@ -721,20 +766,25 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
+    # Retired gens leave the rollback history NOW (still under the mutex), so
+    # a rollback racing the cleanup thread can never pick a gen being
+    # deleted. old_graph (gen N-1) stays in history with its driver OPEN —
+    # closing it here made the retained gen unusable for rollback.
+    stale_backends = graph_index.forget_gens(old_gens) if old_gens else []
+
     def _cleanup_old_gens():
         if old_gens:
             try:
                 new_graph.cleanup_gens(old_gens)
-                logger.info("Cleaned up graph generations %s (serving gen %d)", old_gens, new_gen)
-                # Those gens are gone — rolling back to them would serve an
-                # empty graph, so drop them from the rollback history.
-                for stale in graph_index.forget_gens(old_gens):
-                    if stale is not old_graph and hasattr(stale, "close"):
-                        stale.close()
+                logger.info(
+                    "Cleaned up graph generations %s (serving gen %d, retained gen %s for rollback)",
+                    old_gens, new_gen, prev_gen,
+                )
             except Exception:
                 logger.warning("Failed to clean up old graph generations %s", old_gens, exc_info=True)
-        if hasattr(old_graph, "close"):
-            old_graph.close()
+        for stale in stale_backends:
+            if stale is not old_graph and hasattr(stale, "close"):
+                stale.close()
 
     threading.Thread(target=_cleanup_old_gens, daemon=True, name=f"graph-cleanup-gen{current_gen}").start()
 
@@ -764,6 +814,15 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     )
 
     return {**new_stats, "semantic_rebuild_started": int(semantic_started)}
+
+
+def _gens_to_retire(existing_gens, *, new_gen: int, prev_gen: int | None) -> list[int]:
+    """Retention policy: keep the new gen (N) and the one it replaces (N-1,
+    the rollback target) until the NEXT successful build; retire everything
+    else — older gens and half-built gens left by crashed builds. Returns an
+    explicit list (never "all but mine")."""
+    keep = {new_gen} if prev_gen is None else {new_gen, prev_gen}
+    return sorted(g for g in existing_gens if g is not None and g not in keep)
 
 
 def _abort_graph_build(new_graph, build_id: str | None, exc: Exception) -> None:
@@ -797,13 +856,42 @@ def _abort_graph_build(new_graph, build_id: str | None, exc: Exception) -> None:
 
 
 def _load_scip_refinement(snapshot) -> tuple | None:
-    """(scip_edges, covered_files, stats) if a SCIP index is configured —
-    or None when unavailable/disabled."""
-    from app.core.config import settings
+    """(scip_edges, covered_files, stats) merged over every language in
+    CODEGRAPH_SCIP_LANGUAGES (default: rust iff SCIP_REFINE_ENABLED) — or
+    None when unavailable/disabled."""
+    try:
+        from app.rag.languages import scip_languages
 
-    path = getattr(settings, "scip_index_path", "") or ""
-    enabled = getattr(settings, "scip_refine_enabled", False)
-    if not enabled or not path:
+        languages = scip_languages()
+    except Exception:
+        logger.warning("SCIP refinement: bad CODEGRAPH_SCIP_LANGUAGES — skipping", exc_info=True)
+        return None
+    merged_edges: dict = {}
+    merged_covered: set[str] = set()
+    merged_stats: dict[str, int] = {}
+    loaded = False
+    for language in languages:
+        result = _load_scip_refinement_for(snapshot, language)
+        if result is None:
+            continue
+        loaded = True
+        edges, covered, stats = result
+        for sid, targets in edges.items():
+            merged_edges.setdefault(sid, []).extend(targets)
+        merged_covered |= covered
+        for key, value in stats.items():
+            if isinstance(value, int):
+                merged_stats[key] = merged_stats.get(key, 0) + value
+    if not loaded:
+        return None
+    return merged_edges, merged_covered, merged_stats
+
+
+def _load_scip_refinement_for(snapshot, language: str) -> tuple | None:
+    from app.rag.languages import get_adapter, scip_index_path_for
+
+    path = scip_index_path_for(language)
+    if not path:
         return None
     import os
 
@@ -814,16 +902,22 @@ def _load_scip_refinement(snapshot) -> tuple | None:
         from app.rag.ingestion.scip_ingestor import build_scip_edges, parse_index
 
         index = parse_index(path)
-        covered = {
-            d.relative_path for d in index.documents if d.relative_path.endswith(".rs")
-        }
-        # stale index (older than the indexed commit) still refines better
-        # than regex — but log the mismatch for observability. Reuse the
-        # parsed index: the file is large and was read twice.
-        edges, stats = build_scip_edges(path, snapshot.chunks, index=index)
+        if language == "rust":
+            covered = {
+                d.relative_path for d in index.documents if d.relative_path.endswith(".rs")
+            }
+            # stale index (older than the indexed commit) still refines better
+            # than regex — but log the mismatch for observability. Reuse the
+            # parsed index: the file is large and was read twice.
+            edges, stats = build_scip_edges(path, snapshot.chunks, index=index)
+            return edges, covered, stats
+        suffixes = get_adapter(language).scip_suffixes
+        covered = {d.relative_path for d in index.documents if d.relative_path.endswith(suffixes)}
+        lang_chunks = [c for c in snapshot.chunks if c.language == language]
+        edges, stats = build_scip_edges(path, lang_chunks, index=index, language=language)
         return edges, covered, stats
     except Exception:
-        logger.warning("SCIP refinement failed — falling back to regex edges", exc_info=True)
+        logger.warning("SCIP refinement failed for %s — falling back to extractor edges", language, exc_info=True)
         return None
 
 
@@ -957,27 +1051,43 @@ def index_rust_repository(repository_path: str | None = None) -> IndexingResult:
 
 def _index_rust_repository_locked(repository_path: str | None = None) -> IndexingResult:
     target_path = resolve_repository_path(repository_path)
-    rust_files = _discover_rust_files(target_path)
+    from app.rag.languages import enabled_adapters
+
+    adapters = enabled_adapters(target_path)
+    rust_files = _discover_source_files(target_path, adapters)
     sql_files = _discover_sql_files(target_path)
 
     all_chunks: list[CodeChunk] = []
     sql_edges: list[GraphEdge] = []
     name_index: dict[str, list[str]] = {}
     import_maps: dict[str, dict[str, str]] = {}
+    # tree-sitter-language files: their edges come from resolved refs, not
+    # the Rust regex builder below
+    lang_extractions: dict = {}
 
     for file_path in rust_files + sql_files:
         relative_path = file_path.relative_to(target_path).as_posix()
-        source = file_path.read_text(encoding="utf-8")
-        chunks, extractor_edges = _extract_chunks_for_file(relative_path, source)
+        # rust/sql keep strict decoding (historical behavior); generated or
+        # legacy-encoded JS/Python files must not abort the whole index
+        if relative_path.endswith((".rs", ".sql")):
+            source = file_path.read_text(encoding="utf-8")
+        else:
+            source = file_path.read_text(encoding="utf-8", errors="replace")
+        extraction = _extract_file(relative_path, source, adapters)
+        chunks, extractor_edges = extraction.chunks, extraction.edges
         all_chunks.extend(chunks)
         sql_edges.extend(extractor_edges)
+        if extraction.refs is not None:
+            lang_extractions[relative_path] = extraction
+            continue
         import_maps[relative_path] = _build_import_map(_extract_use_statements(source))
 
-    name_index = _build_name_index(all_chunks)
-    path_index = _build_path_index(all_chunks)
+    legacy_chunks = [c for c in all_chunks if c.file_path not in lang_extractions] if lang_extractions else all_chunks
+    name_index = _build_name_index(legacy_chunks)
+    path_index = _build_path_index(legacy_chunks)
 
     graph_edges: list[GraphEdge] = []
-    for chunk in all_chunks:
+    for chunk in legacy_chunks:
         if _should_skip_edge_extraction(chunk):
             continue
         calls = _extract_call_targets(chunk, name_index, path_index, import_maps.get(chunk.file_path, {}))
@@ -990,6 +1100,7 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
             GraphEdge(source_symbol_id=chunk.symbol_id, target_symbol_id=sid, relation="uses", usage_modes=modes)
             for sid, modes in uses_with_modes
         )
+    graph_edges.extend(_language_edges(lang_extractions, all_chunks))
 
     # SQL structure: migration touches table, column belongs to table, and
     # sea-orm entity fields map to same-named columns. Edges targeting nothing
@@ -1140,6 +1251,34 @@ def rollback_last_build(reason: str = "quality regression detected") -> dict[str
         _REBUILD_MUTEX.release()
 
 
+def _graph_rollback_plan(active: dict) -> tuple[str, int | None] | None:
+    """How to restore the previous graph gen, or None when it is gone.
+
+    ("history", gen) — the replaced backend is still in the proxy history.
+    ("gen", gen)     — no history (process restarted), but the parent build's
+                       gen is retained in Neo4j (retention keeps N-1)."""
+    parent_gen = None
+    parent_id = active.get("parent_build_id")
+    if parent_id:
+        try:
+            from app.rag.reinforcement import build_registry
+
+            parent = build_registry.get_build(parent_id)
+            parent_gen = parent.get("neo4j_gen") if parent else None
+        except Exception:
+            logger.warning("Could not read parent build %s", parent_id, exc_info=True)
+    if graph_index.can_rollback():
+        return ("history", parent_gen)
+    if parent_gen is None or parent_gen == graph_index.serving_gen():
+        return None
+    try:
+        live_gens = graph_index._active().list_gens()
+    except Exception:
+        logger.warning("Could not list graph generations", exc_info=True)
+        return None
+    return ("gen", parent_gen) if parent_gen in live_gens else None
+
+
 def _rollback_last_build_locked(reason: str) -> dict[str, object]:
     from app.rag.reinforcement import build_registry
 
@@ -1151,7 +1290,12 @@ def _rollback_last_build_locked(reason: str) -> dict[str, object]:
     build_type = active.get("build_type")
     rollback_graph = active.get("neo4j_gen") is not None and build_type != "incremental"
     rollback_semantic = build_type in ("both", "semantic")
-    if rollback_graph and not graph_index.can_rollback():
+    if rollback_semantic and semantic_rebuild_is_in_progress():
+        # the next rebuild's begin wipes the previous collection to reuse it
+        # as its shadow — there is nothing safe to roll back to right now
+        return {"error": "A semantic rebuild is in progress — retry the rollback after it completes"}
+    graph_plan = _graph_rollback_plan(active) if rollback_graph else None
+    if rollback_graph and graph_plan is None:
         return {
             "error": "Previous graph generation no longer exists (cleaned up after the swap) — "
                      "rollback would serve an empty graph. Re-index the parent commit instead.",
@@ -1166,8 +1310,22 @@ def _rollback_last_build_locked(reason: str) -> dict[str, object]:
     if rollback_semantic and hasattr(semantic_index, 'rollback_collection'):
         restored_col = semantic_index.rollback_collection()
 
-    if rollback_graph:
-        result = graph_index.rollback()
+    if graph_plan is not None:
+        if graph_plan[0] == "history":
+            result = graph_index.rollback()
+        else:
+            # in-process history is gone (restart) but the retained N-1 gen
+            # still exists in Neo4j — bind a fresh backend to it
+            from app.rag.retrieval.graph import _build_graph_index
+
+            restored = _build_graph_index(gen=graph_plan[1])
+            result = (restored, graph_index.restore(restored))
+        try:
+            from app.core.query_cache import invalidate_tags
+
+            invalidate_tags("graph")
+        except Exception:
+            logger.debug("non-fatal error swallowed", exc_info=True)
         if result:
             restored_backend, current_backend = result
             if hasattr(restored_backend, "set_active_gen"):
@@ -1227,6 +1385,10 @@ def _incremental_update_symbols_locked(
     new_chunks: list[CodeChunk] = []
     incremental_sql_edges: list[GraphEdge] = []
     import_maps: dict[str, dict[str, str]] = {}
+    from app.rag.languages import enabled_adapters
+
+    incremental_adapters = enabled_adapters(target_path)
+    incremental_lang_extractions: dict = {}
 
     for file_path_str in modified_files:
         absolute_path = target_path / file_path_str
@@ -1239,8 +1401,12 @@ def _incremental_update_symbols_locked(
             continue
 
         source = absolute_path.read_text(encoding="utf-8")
-        file_chunks, extractor_edges = _extract_chunks_for_file(file_path_str, source)
-        import_maps[file_path_str] = _build_import_map(_extract_use_statements(source))
+        extraction = _extract_file(file_path_str, source, incremental_adapters)
+        file_chunks, extractor_edges = extraction.chunks, extraction.edges
+        if extraction.refs is not None:
+            incremental_lang_extractions[file_path_str] = extraction
+        else:
+            import_maps[file_path_str] = _build_import_map(_extract_use_statements(source))
         new_ids = {c.symbol_id for c in file_chunks}
         # Symbols that lived in this file but no longer exist (renamed or
         # deleted) — the source of the stale-symbol bug this replaces.
@@ -1262,12 +1428,18 @@ def _incremental_update_symbols_locked(
         edge for edge in existing_edges
         if edge.source_symbol_id not in gone_sources and edge.target_symbol_id not in removed_ids
     ]
-    name_index = _build_name_index(all_chunks)
-    path_index = _build_path_index(all_chunks)
+    # Rust/SQL regex resolution sees only non-adapter-language symbols (the
+    # whole universe for rust-only repos — unchanged behavior)
+    _lang_files = {c.file_path for c in all_chunks if c.language not in ("rust", "sql")}
+    legacy_all = [c for c in all_chunks if c.file_path not in _lang_files] if _lang_files else all_chunks
+    name_index = _build_name_index(legacy_all)
+    path_index = _build_path_index(legacy_all)
 
     new_edges: list[GraphEdge] = []
     for chunk in new_chunks:
         if _should_skip_edge_extraction(chunk):
+            continue
+        if chunk.file_path in incremental_lang_extractions:
             continue
         calls = _extract_call_targets(chunk, name_index, path_index, import_maps.get(chunk.file_path, {}))
         new_edges.extend(
@@ -1279,6 +1451,7 @@ def _incremental_update_symbols_locked(
             GraphEdge(source_symbol_id=chunk.symbol_id, target_symbol_id=sid, relation="uses", usage_modes=modes)
             for sid, modes in uses_with_modes
         )
+    new_edges.extend(_language_edges(incremental_lang_extractions, all_chunks))
     # Phantom-target guard for SQL extractor edges only — an edge to a
     # non-existent sql::column::t::c would become a bare graph node. Rust
     # call edges to unresolved callees are legitimate scaffolding and keep

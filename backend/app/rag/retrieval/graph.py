@@ -256,8 +256,9 @@ class InMemoryGraphIndex:
         pass
 
 
-# Previous backends kept for rollback. Neo4j backends whose gen was cleaned
-# up are pruned (forget_gens) — only in-memory / still-present gens remain.
+# Previous backends kept for rollback. Neo4j retention keeps exactly the
+# previous gen (N-1) until the next successful build; backends whose gen is
+# retired are pruned (forget_gens) — only in-memory / still-present gens remain.
 _HISTORY_LIMIT = 3
 
 
@@ -309,6 +310,20 @@ class GraphIndexProxy:
     def can_rollback(self) -> bool:
         with self._lock:
             return bool(self._history)
+
+    def serving_gen(self) -> int | None:
+        """Gen of the serving backend (None for in-memory backends)."""
+        return getattr(self._active(), "_gen", None)
+
+    def restore(self, backend):
+        """Make `backend` the serving one WITHOUT pushing the current backend
+        into history — rollback to a retained gen when the in-process history
+        is empty (e.g. after a restart). Returns the replaced backend."""
+        self._active()
+        with self._lock:
+            current = self._backend
+            self._backend = backend
+        return current
 
     def rollback(self):
         """Rollback to the previous backend. Returns (old, current) or None."""

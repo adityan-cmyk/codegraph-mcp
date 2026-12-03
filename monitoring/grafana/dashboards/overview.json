@@ -490,6 +490,57 @@
       ]
     },
     {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Gate verdicts / hour (deferred_unavailable = decision model down, entry left pending)",
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 0,
+        "y": 30
+      },
+      "targets": [
+        {
+          "expr": "sum by (verdict) (increase(gate_verdicts_total[1h]))",
+          "legendFormat": "{{verdict}}"
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "type": "stat",
+      "title": "Feedback rejected (24h)",
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 8,
+        "y": 30
+      },
+      "targets": [
+        {
+          "expr": "sum by (kind, reason) (increase(feedback_rejected_total[24h]))",
+          "legendFormat": "{{kind}}: {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 37,
+      "type": "timeseries",
+      "title": "Votes rejected / hour (duplicate, cap, unknown symbol)",
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 16,
+        "y": 30
+      },
+      "targets": [
+        {
+          "expr": "sum by (reason) (increase(feedback_rejected_total{kind=\"vote\"}[1h]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
       "id": 40,
       "type": "row",
       "title": "Build History (from Postgres \u2014 includes builds predating metrics)",
@@ -497,7 +548,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 30
+        "y": 35
       },
       "collapsed": false
     },
@@ -513,7 +564,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 31
+        "y": 36
       },
       "targets": [
         {
@@ -537,7 +588,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 39
+        "y": 44
       },
       "collapsed": false
     },
@@ -553,7 +604,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 40
+        "y": 45
       },
       "targets": [
         {
@@ -584,7 +635,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 48
+        "y": 53
       },
       "targets": [
         {
@@ -611,7 +662,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 100
+        "y": 105
       },
       "panels": [],
       "id": 53
@@ -635,7 +686,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 101
+        "y": 106
       }
     },
     {
@@ -662,7 +713,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 101
+        "y": 106
       }
     },
     {
@@ -684,21 +735,21 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 101
+        "y": 106
       }
     },
     {
       "id": 57,
       "type": "row",
       "title": "User keys",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 109 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 114 }
     },
     {
       "id": 58,
       "type": "volkovlabs-form-panel",
       "title": "User keys — create / list / revoke (writes to Postgres)",
       "description": "One access key per person — per-user rate limits, usage attribution, and individual revocation. The shared MCP token keeps working for agents/scripts.\n\nHOW TO CREATE A KEY\n1. Paste the admin panel token (ADMIN_PANEL_TOKEN) into 'Admin token'. It is held in browser memory only and never saved to this dashboard (Save Default is disabled).\n2. Enter 'User name' and 'User email' (who the key belongs to — used in alerts and digests).\n3. Click 'Create key'.\n4. Copy the token from 'Result' IMMEDIATELY — it is shown once and only its SHA-256 hash is stored, so it can never be retrieved again.\n\nLIST: click 'List keys' to see every key id, status (active/REVOKED), owner, prefix, and last-used time.\n\nREVOKE: type the numeric 'Key id' from the list, then click 'Revoke key id'. That person loses access instantly; everyone else's key keeps working.\n\nUSING A KEY: send it as 'Authorization: Bearer <key>' on MCP (:8002/mcp) or REST (:8000/api). Wrong admin token → 401 (brute-force locked after repeated failures); empty name or bad email → 422.",
-      "gridPos": { "h": 16, "w": 24, "x": 0, "y": 110 },
+      "gridPos": { "h": 16, "w": 24, "x": 0, "y": 115 },
       "options": {
         "sync": false,
         "initial": { "method": "-", "url": "", "datasource": "", "header": [], "contentType": "application/json", "code": "return;", "highlight": false, "highlightColor": "red", "confirm": false, "payloadMode": "all", "getPayload": "return {};", "payload": {} },

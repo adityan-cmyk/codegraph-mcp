@@ -152,13 +152,25 @@ Every graph+semantic rebuild is registered in the build registry:
   - Neo4j: swaps active generation back to the previous one
   - No re-indexing needed — old data is kept for rollback
 - Manual rollback: `POST /api/feedback/build/rollback`
+- **Retention**: exactly one previous build is kept — Neo4j gen N-1 and the
+  previous Weaviate collection — until the NEXT successful build. At swap time
+  only gens other than N and N-1 are deleted (an explicit list fixed under the
+  rebuild mutex: older gens and half-built gens from crashed builds); the
+  previous Weaviate collection is wiped only by the next rebuild's
+  `begin_rebuild` (CodeChunk/CodeChunkB alternate). Rollback works after a
+  restart too: with no in-process history it binds the parent build's gen if
+  it still exists in Neo4j, and the other collection if it still holds data.
+  Only one step back is possible; rollback is refused while a semantic rebuild
+  is running (its shadow reuses the previous collection's name). Retained
+  nodes never leak into answers: every Cypher query filters on the serving
+  gen, and edges only ever join nodes of the same gen.
 
 ### Zero-Downtime Rebuilds
 
 Both Weaviate and Neo4j support zero-downtime rebuilds:
 
 - **Weaviate**: new data goes into a shadow collection while the old one keeps serving queries. Atomic swap on commit. Old collection kept for rollback.
-- **Neo4j**: new data uses a new generation tag (`gen=N+1`). Atomic swap via `GraphIndexProxy`. Old generation kept for rollback.
+- **Neo4j**: new data uses a new generation tag (`gen=N+1`). Atomic swap via `GraphIndexProxy`. Old generation kept for rollback (see Retention above — Neo4j holds at most two gens between builds).
 - Tested: 206 concurrent queries during rebuild, 0 failures.
 
 ### Feedback API Endpoints
@@ -175,6 +187,12 @@ Both Weaviate and Neo4j support zero-downtime rebuilds:
 | `/api/feedback/build/rollback` | POST | Rollback to previous build |
 
 ### AI Feedback Schema
+
+`client_id` is a free-text **label** only. Every entry is attributed to a
+server-derived `identity` column — the per-user key id (`mcp-user-<id>` /
+`rest-user-<id>`) or the client address (`mcp-ip-…` / `rest-ip-…`) — and each
+identity may submit at most `AI_FEEDBACK_DAILY_CAP` (50) entries per rolling
+24h; extra submissions are rejected (`feedback_rejected_total{kind="ai_feedback",reason="rate_limited"}`).
 
 ```json
 POST /api/feedback/ai
@@ -242,6 +260,8 @@ The live embedding model is `BAAI/bge-base-en-v1.5` (768-dim, embedded locally b
 - Golden set fairness check: 89 pairs, only ~3% name-match-heavy (≥50% of query terms appearing in the expected symbol path) — the set is overwhelmingly natural-language, so the benchmark does not structurally favor lexical models.
 
 **Decision: keep bge-base-en-v1.5.** Revisit only with a candidate that (a) loads on pinned current transformers without remote code, and (b) beats bge-base on the golden proxy.
+
+**Revision pin**: the model is pinned to hub commit `a5beb1e3e68b9ab74eb54cfd186867f64f240e1a` — the Dockerfile preload and `weaviate_semantic.py` both read `EMBED_MODEL_REVISION` (build arg → runtime env; code default is the same sha). To change it, bump both defaults together and re-index (vectors from different revisions must not be mixed).
 
 ### Incremental Ingest
 
@@ -404,6 +424,9 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `ENVIRONMENT` | `production` (compose) | Anything but `local` fails closed: the backend refuses to start with auth tokens unset. Set `ENVIRONMENT=local` only on a dev box |
 | `OFFSITE_BACKUP_ENABLED` | `false` | Rsync the nightly dump off-host after the restore test passes |
 | `OFFSITE_BACKUP_TARGET` | — | rsync-compatible destination (`host:/path`) when off-site backups are enabled |
+| `EMBED_MODEL_REVISION` | `a5beb1e3…` (image build arg) | Hub commit of `BAAI/bge-base-en-v1.5` preloaded and loaded at runtime — change only with a rebuild + re-index |
+| `RUST_IMAGE` (scripts) | `rust:1.100.1-bookworm` | Toolchain image for `generate-scip.sh` / `semver-checks.sh` |
+| `SEMVER_CHECKS_VERSION` (scripts) | `0.52.0` | cargo-semver-checks version; must support `RUST_IMAGE`'s rustdoc JSON format |
 
 ---
 
@@ -443,6 +466,36 @@ OFFSITE_BACKUP_TARGET=host:/remote/path   # any rsync target; SSH key must work
 ```
 
 When enabled, the nightly dump is rsynced to the target after the restore test passes (3 retries, email alert on failure, remote retention mirrors the 7-day local one).
+
+### Python dependency lock
+
+`backend/requirements.in` is the source; `backend/requirements.txt` is the
+hash-locked output and is never hand-edited. Regenerate it with:
+
+```bash
+./scripts/lock-requirements.sh                       # keep existing pins
+./scripts/lock-requirements.sh --upgrade-package X   # bump one package
+```
+
+It runs `pip-compile --generate-hashes` inside `python:3.12-slim` (the image's
+platform, never the host) and fails if any `nvidia-*`, `triton` or `cuda-*`
+package appears — torch comes from the PyTorch **CPU** index
+(`torch==…+cpu`, wheels for linux amd64 and arm64, no CUDA dependencies); the
+index line is carried into the lock so the Dockerfile's
+`pip install --require-hashes` resolves it. CI (`lock-check` job) re-runs the
+script and fails on any diff, i.e. when `requirements.in` changed without a
+re-lock.
+
+> **Pending (2026-12):** `requirements.in` now adds `torch==2.13.0+cpu`
+> (replacing the CUDA build), `httpx`, `tree-sitter==0.27.0` and
+> `tree-sitter-language-pack==1.28.0`, but `requirements.txt` has **not** been
+> regenerated yet. Run `./scripts/lock-requirements.sh` and commit the result
+> **before the next image build** — until then the image still installs CUDA
+> torch and lacks the tree-sitter packages (the language parsers import them
+> lazily and are unavailable), and CI's `lock-check` job fails.
+> `tree-sitter-language-pack` 1.x downloads each grammar on first use (not
+> hash-locked); prefetch the needed grammars at image build time rather than
+> letting the runtime fetch them.
 
 ### Testing
 

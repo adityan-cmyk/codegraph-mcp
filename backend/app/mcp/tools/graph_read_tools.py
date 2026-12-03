@@ -364,7 +364,7 @@ def _test_symbol_ids() -> set[str]:
 
 
 def get_tests_for_symbol(symbol_id: str, depth: int = 1, include_assertions: bool = True) -> dict[str, object]:
-    """Find the tests that cover a symbol — test fns that CALL it or reference its type (USES), from symbols flagged is_test (#[test]/#[tokio::test]/#[cfg(test)] modules). Use this before changing a symbol to see if existing tests will catch regressions. Transitive coverage matters: a symbol may only be exercised through a wrapper (depth=2 finds tests of its callers). Assertion lines from each matched test are returned so you can see WHAT is verified, not just that a test exists. Provide the full symbol_id (e.g. 'crates::billing::settle::process_payment'). Optional: depth=1..3 (default 1 — direct tests only; 2 includes tests of direct callers, 3 one more hop), include_assertions=false to skip reading test bodies. Read-only, safe to call anytime."""
+    """Find the tests that cover a symbol — test fns that CALL it or reference its type (USES), from symbols flagged is_test (Rust #[test]/#[tokio::test]/#[cfg(test)] modules; Python test_*.py/*_test.py files and unittest.TestCase classes; Java src/test/** and @Test methods; TS/JS *.test.*/*.spec.*/__tests__ files, one symbol per top-level describe/it/test block). Use this before changing a symbol to see if existing tests will catch regressions. Transitive coverage matters: a symbol may only be exercised through a wrapper (depth=2 finds tests of its callers). Assertion lines from each matched test are returned so you can see WHAT is verified, not just that a test exists. Provide the full symbol_id (e.g. 'crates::billing::settle::process_payment'). Optional: depth=1..3 (default 1 — direct tests only; 2 includes tests of direct callers, 3 one more hop), include_assertions=false to skip reading test bodies. Read-only, safe to call anytime."""
     symbol_id = symbol_id.strip()
     if not symbol_id:
         return {"error": "symbol_id is required"}
@@ -468,6 +468,14 @@ def _short_name(symbol_id: str) -> set[str]:
 
 
 _ASSERT_RE = None
+# python assert / unittest self.assertX / pytest.raises; JUnit assertX /
+# assertThat / verify; jest/vitest expect(...)
+import re as _re_mod  # noqa: E402
+
+_NON_RUST_ASSERT_RE = _re_mod.compile(
+    r"(^\s*assert\b|\bself\.assert\w*\(|\bpytest\.raises\(|\bassert[A-Z]\w*\(|\bassertThat\(|"
+    r"\bverify\(|\bexpect\(|\bfail\()"
+)
 
 
 def _extract_assertions(test_row: dict) -> list[dict[str, object]]:
@@ -486,6 +494,7 @@ def _extract_assertions(test_row: dict) -> list[dict[str, object]]:
     end = int(meta.get("end_line") or test_row.get("end_line") or 0)
     if not file_path or not start:
         return []
+    assert_re = _ASSERT_RE if file_path.endswith(".rs") else _NON_RUST_ASSERT_RE
 
     from pathlib import Path
 
@@ -505,7 +514,7 @@ def _extract_assertions(test_row: dict) -> list[dict[str, object]]:
     out: list[dict[str, object]] = []
     for lineno in range(max(start, 1), min(end, len(lines)) + 1):
         raw = lines[lineno - 1]
-        if _ASSERT_RE.search(raw):
+        if assert_re.search(raw):
             out.append({
                 "file_path": file_path,
                 "line": lineno,
@@ -946,9 +955,13 @@ def submit_ai_feedback(
 ) -> dict[str, object]:
     """Submit a full post-analysis feedback summary after completing a PR review. This is the PRIMARY feedback mechanism — call this after your entire review is done with all tools you called, which results were helpful, what you expected but didn't find, a quality rating (1-5), and improvement suggestions. Also pass tool_wins: [{tool, finding, symbol_id?}] — attribute each review finding to the tool that directly produced it, so per-tool value can be measured across reviews (an overall rating can't tell which tool earned it). The feedback goes through a quality gate (only specific, actionable feedback is accepted) and at 10 accepted feedbacks, a new build is auto-triggered. This tool replaces the HTTP POST to /api/feedback/ai — use this MCP tool instead."""
     try:
+        from app.core.request_context import current_identity
         from app.rag.reinforcement import ai_feedback_store
+        # identity is server-derived (per-user key / client IP set by the MCP
+        # server); client_id is stored as a free-text label only.
         return ai_feedback_store.submit_feedback(
             client_id=client_id or None,
+            identity=current_identity(),
             pr_context=pr_context or None,
             tools_called=tools_called or [],
             results_used=results_used or [],
@@ -1568,18 +1581,83 @@ def _sccs(edges: list[tuple[str, str]], min_size: int = 2) -> list[list[str]]:
     return sccs
 
 
-def get_crate_graph(crate: str = "") -> dict[str, object]:
-    """Workspace crate dependencies from Cargo.toml — path deps and workspace-inherited deps between crates, with dependents and crate-level cycles. Cross-crate changes are riskier: a crate with many internal dependents has a wider blast radius. Call without arguments for the full workspace summary with cycles; pass a crate name (e.g. 'common') for that crate's dependencies, dependents, and cycle membership. Read-only, safe to call anytime."""
+def get_crate_graph(crate: str = "", language: str = "") -> dict[str, object]:
+    """Workspace crate/package dependencies — Rust: Cargo.toml path deps and workspace-inherited deps between crates; Python: pyproject.toml/setup.cfg packages; Java: Maven pom.xml modules / Gradle settings.gradle includes; TypeScript/JS: package.json workspaces / pnpm-workspace.yaml — with dependents and module-level cycles. Cross-crate/package changes are riskier: a unit with many internal dependents has a wider blast radius. Call without arguments for the full workspace summary with cycles (Rust first; other indexed languages when there is no Cargo workspace); pass a crate/package name (e.g. 'common') for its dependencies, dependents, and cycle membership; pass language='python'|'java'|'typescript' to pick a non-Rust manifest graph. Read-only, safe to call anytime."""
+    language = (language or "").strip().lower()
+    if language and language not in ("rust", "rs"):
+        return _language_module_graph(language, crate)
     try:
         from app.rag.ingestion.crate_graph import load_crate_graph, crate_edges
         graph = load_crate_graph()
     except Exception as exc:
+        if not language:
+            fallback = _fallback_language_module_graph(crate)
+            if fallback is not None:
+                return fallback
         return {"error": f"crate graph unavailable: {exc}"}
 
     if not graph:
+        if not language:
+            fallback = _fallback_language_module_graph(crate)
+            if fallback is not None:
+                return fallback
         return {"error": "no workspace members found — is this a Cargo workspace?"}
 
-    edges = crate_edges(graph)
+    return _crate_graph_summary(graph, crate_edges(graph), crate)
+
+
+def _fallback_language_module_graph(crate: str) -> dict[str, object] | None:
+    """No Cargo workspace: answer from the first other indexed language that
+    has a manifest graph (CODEGRAPH_LANGUAGES)."""
+    try:
+        from app.rag.languages import active_languages
+    except Exception:
+        return None
+    for lang in active_languages():
+        if lang == "rust":
+            continue
+        result = _language_module_graph(lang, crate)
+        if "error" not in result and "note" not in result:
+            return result
+    return None
+
+
+def _language_module_graph(language: str, crate: str) -> dict[str, object]:
+    try:
+        from app.rag.languages import get_adapter
+
+        adapter = get_adapter(language)
+    except Exception as exc:
+        return {"error": str(exc), "language": language}
+    if not adapter.supports_manifests:
+        return {"note": f"get_crate_graph is not supported for {adapter.name}", "language": adapter.name}
+    try:
+        from pathlib import Path
+
+        from app.rag.indexing_service import resolve_repository_path
+
+        graph = adapter.load_manifest_graph(Path(resolve_repository_path(None)))
+    except Exception as exc:
+        return {"error": f"{adapter.name} module graph unavailable: {exc}", "language": adapter.name}
+    if not graph:
+        return {
+            "error": f"no {adapter.name} workspace packages/modules found",
+            "language": adapter.name,
+            "hint": {
+                "python": "looked for pyproject.toml ([project]/[tool.poetry] name) and setup.cfg [metadata] name",
+                "java": "looked for pom.xml <artifactId>/<modules> and settings.gradle include(...)",
+                "typescript": "looked for package.json 'workspaces' and pnpm-workspace.yaml",
+            }.get(adapter.name, ""),
+        }
+    edges = sorted({(name, dep) for name, info in graph.items() for dep in info["dependencies"]
+                    if dep in graph and dep != name})
+    result = _crate_graph_summary(graph, edges, crate)
+    result["language"] = adapter.name
+    result["unit"] = "module" if adapter.name == "java" else "package"
+    return result
+
+
+def _crate_graph_summary(graph: dict, edges: list[tuple[str, str]], crate: str) -> dict[str, object]:
 
 
     if crate:
@@ -1768,7 +1846,7 @@ def search_symbols_enhanced(query: str, limit: int = 20, search_files: bool = Tr
 
     # a filename-looking query wants the file's symbols first — fuzzy name
     # hits (module names, artifacts) ranked above file matches before
-    looks_like_file = query.strip().endswith(".rs") or "/" in query
+    looks_like_file = query.strip().endswith((".rs", ".py", ".java", ".ts", ".tsx", ".js", ".jsx")) or "/" in query
     if looks_like_file:
         results.sort(key=lambda r: 0 if r.get("match_type") == "file_path" else 1)
 
@@ -2157,7 +2235,7 @@ def compute_coverage(repository_path: str, chunks: list) -> dict[str, object]:
         f for f in disk
         if is_test_file_path(f) and symbol_counts.get(f, 0) == 0
     )
-    return {
+    out: dict[str, object] = {
         "rust_files_on_disk": len(disk),
         "files_indexed": len(indexed_rs),
         "missing_from_index": missing[:20],
@@ -2165,6 +2243,29 @@ def compute_coverage(repository_path: str, chunks: list) -> dict[str, object]:
         "test_files_zero_symbols": test_files_zero_symbols[:20],
         "test_files_zero_symbols_count": len(test_files_zero_symbols),
     }
+    # other indexed languages (CODEGRAPH_LANGUAGES) — absent for rust-only
+    try:
+        from app.rag.languages import active_languages, get_adapter
+
+        per_lang: dict[str, dict[str, object]] = {}
+        for lang in active_languages():
+            if lang == "rust":
+                continue
+            adapter = get_adapter(lang)
+            on_disk = {p.relative_to(repo).as_posix() for p in adapter.discover(repo)}
+            indexed = {c.file_path for c in chunks if c.language == lang}
+            lang_missing = sorted(on_disk - indexed)
+            per_lang[lang] = {
+                "files_on_disk": len(on_disk),
+                "files_indexed": len(indexed),
+                "missing_from_index": lang_missing[:20],
+                "missing_count": len(lang_missing),
+            }
+        if per_lang:
+            out["languages"] = per_lang
+    except Exception:
+        logger.debug("per-language coverage unavailable", exc_info=True)
+    return out
 
 
 def get_index_meta() -> dict[str, object]:
@@ -2323,7 +2424,7 @@ _DECISION_LOCK = threading.Lock()
 
 
 def resolve_stacktrace(stacktrace: str, include_neighborhood: bool = False) -> dict[str, object]:
-    """Map panic backtraces or file:line log entries to graph symbols. Provide raw stacktrace text (any format) — every 'path/to/file.rs:LINE' found is resolved to the innermost enclosing symbol with its location. Use this during incidents to go from a crash to the code neighborhood in one call. Optional: include_neighborhood=true adds a compact blast-radius summary per frame."""
+    """Map crash stacktraces or file:line log entries to graph symbols. Provide raw stacktrace text — every frame found is resolved to the innermost enclosing symbol with its location. Formats: Rust panic backtraces ('path/to/file.rs:LINE'); when the language is indexed (CODEGRAPH_LANGUAGES), Python tracebacks ('File "x.py", line N, in f'), Java ('at com.x.Foo.bar(Foo.java:42)'), and JS/TS ('at fn (src/x.ts:10:5)'). Use this during incidents to go from a crash to the code neighborhood in one call. Optional: include_neighborhood=true adds a compact blast-radius summary per frame."""
     import re as _re
 
     from app.core.index_store import index_metadata_store
@@ -2335,7 +2436,26 @@ def resolve_stacktrace(stacktrace: str, include_neighborhood: bool = False) -> d
         (f.removeprefix("./").removeprefix("/"), ln)
         for f, ln in _re.findall(r"([A-Za-z0-9_./-]+\.rs):(\d+)", stacktrace)
     ]
-    if not frames:
+    # other indexed languages (CODEGRAPH_LANGUAGES) — empty for rust-only
+    lang_frames: list[tuple[object, object]] = []
+    lang_names: list[str] = []
+    try:
+        from app.rag.languages import active_languages, get_adapter
+
+        for lang in active_languages():
+            if lang == "rust":
+                continue
+            adapter = get_adapter(lang)
+            if not adapter.supports_stacktrace:
+                continue
+            lang_names.append(lang)
+            lang_frames.extend((adapter, fr) for fr in adapter.parse_stack_frames(stacktrace))
+    except Exception:
+        logger.debug("language stack-frame parsing unavailable", exc_info=True)
+    if not frames and not lang_frames:
+        if lang_names:
+            return {"error": "no stack frames found in the stacktrace text — looked for rust 'file.rs:line'"
+                             + "".join(f", {n}" for n in lang_names) + " frame formats"}
         return {"error": "no 'file.rs:line' frames found in the stacktrace text"}
 
     snapshot = index_metadata_store.load_snapshot()
@@ -2388,11 +2508,69 @@ def resolve_stacktrace(stacktrace: str, include_neighborhood: bool = False) -> d
             entry["risk_score"] = br.get("risk_score", "unknown")
         resolved.append(entry)
 
+    for adapter, frame in lang_frames:
+        entry = _resolve_language_frame(adapter, frame, by_file, snapshot)
+        if entry.get("symbol_id"):
+            key = f"{entry['symbol_id']}:{entry['line']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            if include_neighborhood and graph_index.has_symbol(entry["symbol_id"]):
+                br = get_blast_radius(entry["symbol_id"], summary_only=True)
+                entry["callers"] = br.get("callers_direct_count", 0)
+                entry["type_references"] = br.get("type_reference_count", 0)
+                entry["risk_score"] = br.get("risk_score", "unknown")
+        resolved.append(entry)
+
     return {
-        "frames_found": len(frames),
+        "frames_found": len(frames) + len(lang_frames),
         "resolved": len([r for r in resolved if r.get("symbol_id")]),
         "frames": resolved,
     }
+
+
+def _resolve_language_frame(adapter, frame, by_file: dict, snapshot) -> dict:
+    """One non-Rust frame -> innermost enclosing symbol. Paths in tracebacks
+    are often absolute (/srv/app/src/x.py) or package-relative (com/x/Foo.java):
+    match indexed paths on full segment boundaries, longest match wins, and
+    an ambiguous tie resolves to nothing rather than a guess."""
+    path = frame.file_path.replace("\\", "/")
+    line = frame.line
+    entry: dict[str, object] = {"file_path": path, "line": line, "language": adapter.name}
+    if frame.function:
+        entry["function"] = frame.function
+    lang_files = [f for f, cs in by_file.items() if cs and cs[0].language == adapter.name]
+    matched = path if path in by_file else None
+    if matched is None:
+        stripped = path.lstrip("/")
+        hits = [f for f in lang_files if stripped.endswith("/" + f) or f.endswith("/" + stripped) or f == stripped]
+        if hits:
+            best = max(len(f) for f in hits)
+            top = [f for f in hits if len(f) == best]
+            if len(top) == 1:
+                matched = top[0]
+            else:
+                entry["symbol_id"] = None
+                entry["note"] = f"ambiguous file match: {sorted(top)[:5]}"
+                return entry
+    if matched is None:
+        entry["symbol_id"] = None
+        entry["note"] = "no indexed file matches this frame"
+        return entry
+    entry["file_path"] = matched
+    kinds = adapter.body_kinds | adapter.type_kinds
+    candidates = [c for c in by_file.get(matched, []) if c.start_line <= line <= c.end_line and c.kind in kinds]
+    if not candidates:
+        entry["symbol_id"] = None
+        entry["note"] = "no enclosing symbol in the index"
+        return entry
+    innermost = max(candidates, key=lambda c: (c.start_line, -c.end_line))
+    entry.update({
+        "symbol_id": innermost.symbol_id,
+        "kind": innermost.kind,
+        "symbol_lines": [innermost.start_line, innermost.end_line],
+    })
+    return entry
 
 
 def find_dead_code(limit: int = 50, module_prefix: str = "") -> dict[str, object]:
@@ -2491,7 +2669,7 @@ def diff_modules(module_a: str, module_b: str) -> dict[str, object]:
 
 
 def find_warnings_in_blast_radius(symbol_id: str, radius: int = 2, kinds: list[str] | None = None) -> dict[str, object]:
-    """Find code warnings (TODO/FIXME/HACK comments, swallowed errors, stub functions, commented-out code, fail-open defaults) in a symbol's blast radius. This is the metal detector: bugs live in comments, dead code, and discarded Results — none visible in the dependency graph. Use during PR review or incident triage on hotspots. Detector kinds include 'dropped_future' (let _ = …await — result discarded), 'error_mask' (map_err(|_e| …) — the error is erased), and 'constant_return' (decision fns that always return the same value, like is_enabled -> true). Provide the full symbol_id. Optional: radius (default 2, max 3 — how many dependency hops to include), kinds=['todo','fixme','hack','xxx','commented_code','error_swallow','fail_open','stub_fn','unsafe_block','ffi_boundary','panic_path','unwrap_density','dropped_future','error_mask','constant_return'] to filter."""
+    """Find code warnings (TODO/FIXME/HACK comments, swallowed errors, stub functions, commented-out code, fail-open defaults) in a symbol's blast radius. This is the metal detector: bugs live in comments, dead code, and discarded Results — none visible in the dependency graph. Use during PR review or incident triage on hotspots. Detector kinds include 'dropped_future' (let _ = …await — result discarded), 'error_mask' (map_err(|_e| …) — the error is erased), and 'constant_return' (decision fns that always return the same value, like is_enabled -> true). Non-Rust languages (CODEGRAPH_LANGUAGES) add: 'broad_except' (bare except / except BaseException, catch Throwable), 'suppressed_warning' (@SuppressWarnings, @ts-ignore, eslint-disable, # type: ignore, # noqa), 'type_escape' (TS `as any`); 'error_swallow' covers except…: pass and empty catch blocks. Provide the full symbol_id. Optional: radius (default 2, max 3 — how many dependency hops to include), kinds=['todo','fixme','hack','xxx','commented_code','error_swallow','fail_open','stub_fn','unsafe_block','ffi_boundary','panic_path','unwrap_density','dropped_future','error_mask','constant_return','broad_except','suppressed_warning','type_escape'] to filter."""
     if not graph_index.has_symbol(symbol_id):
         return {"error": f"Symbol '{symbol_id}' not found in the graph index.", "symbol_id": symbol_id, "hint": "Use search_symbols to find the correct symbol_id."}
     radius = max(1, min(int(radius), 3))

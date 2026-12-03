@@ -1483,7 +1483,7 @@ class ToolsDocContractTestCase(unittest.TestCase):
 
         doc_candidates = [
             Path("/app/docs/tools.md"),          # test container mount
-            Path(__file__).resolve().parents[2] / "docs" / "tools.md",  # repo checkout
+            Path(__file__).resolve().parents[3] / "docs" / "tools.md",  # repo checkout
         ]
         doc = next((p for p in doc_candidates if p.exists()), None)
         self.assertIsNotNone(doc, "docs/tools.md not found (expected at /app/docs or repo root)")

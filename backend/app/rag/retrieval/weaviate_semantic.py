@@ -1,4 +1,5 @@
 import logging
+import os
 import threading
 import uuid
 
@@ -16,6 +17,12 @@ _UUID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "oncall-assistant.local")
 
 _EMBED_MODEL = None
 _EMBED_MODEL_NAME = "BAAI/bge-base-en-v1.5"
+# Hub commit the model is pinned to. The Dockerfile preloads exactly this
+# revision (same EMBED_MODEL_REVISION build arg/env), so runtime loads hit the
+# baked cache instead of resolving "main" — a re-pushed repo can't silently
+# change the vectors. Bump both together and re-index.
+_EMBED_MODEL_DEFAULT_REVISION = "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+_EMBED_MODEL_REVISION = os.environ.get("EMBED_MODEL_REVISION") or _EMBED_MODEL_DEFAULT_REVISION
 _EMBED_DIMENSIONS = 768
 # index_meta_kv key holding the serving collection — written on every swap.
 _ACTIVE_COLLECTION_META_KEY = "weaviate_active_collection"
@@ -24,8 +31,8 @@ _ACTIVE_COLLECTION_META_KEY = "weaviate_active_collection"
 def _get_embed_model():
     global _EMBED_MODEL
     if _EMBED_MODEL is None:
-        logger.info("Loading sentence-transformers model (%s)...", _EMBED_MODEL_NAME)
-        _EMBED_MODEL = SentenceTransformer(_EMBED_MODEL_NAME)
+        logger.info("Loading sentence-transformers model (%s@%s)...", _EMBED_MODEL_NAME, _EMBED_MODEL_REVISION)
+        _EMBED_MODEL = SentenceTransformer(_EMBED_MODEL_NAME, revision=_EMBED_MODEL_REVISION)
         logger.info("Model loaded: %s (dim=%d)", _EMBED_MODEL_NAME, _EMBED_DIMENSIONS)
     return _EMBED_MODEL
 
@@ -85,6 +92,7 @@ class WeaviateSemanticIndex:
         self._shadow_collection: str | None = None
         self._lock = threading.Lock()
         self._collection_history: list[str] = []
+        self._rolled_back_from: str | None = None
         self._progress_total = 0
         self._progress_done = 0
 
@@ -164,9 +172,16 @@ class WeaviateSemanticIndex:
     # ---- zero-downtime rebuild ----
 
     def begin_rebuild(self) -> None:
-        """Create a shadow collection so reads keep hitting the old one."""
+        """Create a shadow collection so reads keep hitting the old one.
+
+        Retention: the shadow name IS the previous build's collection (the two
+        names alternate), so the previous collection — the rollback target —
+        survives until exactly this point: the NEXT rebuild's begin."""
         with self._lock:
             shadow_name = "CodeChunkB" if self._active_collection == "CodeChunk" else "CodeChunk"
+            # about to be wiped — no longer a rollback target
+            self._collection_history = [c for c in self._collection_history if c != shadow_name]
+            self._rolled_back_from = None
             try:
                 self._get_client().collections.delete(shadow_name)
             except Exception:
@@ -185,7 +200,9 @@ class WeaviateSemanticIndex:
                 logger.warning("commit_rebuild called but no shadow collection is set")
                 return
             old = self._active_collection
-            self._collection_history.append(old)
+            # Only the immediately previous collection still holds data (the
+            # other name is the one just committed), so history depth is 1.
+            self._collection_history = [old]
             self._active_collection = self._shadow_collection
             self._shadow_collection = None
             if hasattr(self, '_collection_cache'):
@@ -214,14 +231,40 @@ class WeaviateSemanticIndex:
             logger.warning("Aborted semantic rebuild — shadow '%s' discarded, '%s' still active",
                            shadow, self._active_collection)
 
-    def rollback_collection(self) -> str | None:
-        """Rollback to the previous active collection. Returns the restored name or None."""
-        with self._lock:
-            if not self._collection_history:
-                logger.warning("Rollback attempted but no collection history available")
+    def _retained_previous_collection(self) -> str | None:
+        """The other collection name when it still exists with data — the
+        rollback target after a restart emptied the in-process history."""
+        other = "CodeChunkB" if self._active_collection == "CodeChunk" else "CodeChunk"
+        if other == self._rolled_back_from:
+            return None  # that is the NEWER build we just rolled back from
+        try:
+            client = self._get_client()
+            if other not in client.collections.list_all():
                 return None
+            total = client.collections.get(other).aggregate.over_all().total_count
+            return other if total else None
+        except Exception:
+            logger.warning("Could not inspect retained collection '%s'", other, exc_info=True)
+            return None
+
+    def rollback_collection(self) -> str | None:
+        """Rollback to the previous active collection. Returns the restored name or None.
+
+        Refuses while a shadow rebuild is in flight: the shadow reuses the
+        previous collection's name, so "rolling back" would serve it half-built."""
+        with self._lock:
+            if self._shadow_collection:
+                logger.warning("Rollback refused: shadow rebuild into '%s' in progress", self._shadow_collection)
+                return None
+            if not self._collection_history:
+                retained = self._retained_previous_collection()
+                if retained is None:
+                    logger.warning("Rollback attempted but no collection history available")
+                    return None
+                self._collection_history.append(retained)
             current = self._active_collection
             previous = self._collection_history.pop()
+            self._rolled_back_from = current
             self._active_collection = previous
             self._persist_active_collection(previous)
             logger.warning("Rolled back collection '%s' -> '%s'", current, previous)

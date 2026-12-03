@@ -49,6 +49,20 @@ PENDING_MAX_AGE_DAYS = 7
 # pending after this long.
 CLAIM_TIMEOUT_MINUTES = 30
 
+# Submissions per caller identity per rolling 24h. Each accepted entry moves
+# symbol weights and counts toward the auto-rebuild trigger, so one caller
+# must not be able to flood the gate.
+AI_FEEDBACK_DAILY_CAP = 50
+
+
+def _count_rejection(reason: str) -> None:
+    try:
+        from app.core.prom_metrics import FEEDBACK_REJECTED
+
+        FEEDBACK_REJECTED.labels(kind="ai_feedback", reason=reason).inc()
+    except Exception:
+        logger.debug("non-fatal error swallowed", exc_info=True)
+
 
 def _connect():
     return psycopg.connect(_DSN, row_factory=dict_row)
@@ -99,6 +113,15 @@ def _ensure_schema():
                 )
                 cur.execute(
                     "ALTER TABLE ai_feedback ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ"
+                )
+                # Server-derived caller identity (per-user key id or client
+                # IP) — the attribution / rate-limit key. client_id is only a
+                # free-text label the caller chooses.
+                cur.execute(
+                    "ALTER TABLE ai_feedback ADD COLUMN IF NOT EXISTS identity TEXT"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS ai_fb_identity_idx ON ai_feedback(identity, created_at)"
                 )
                 cur.execute(
                     """
@@ -161,12 +184,25 @@ def submit_feedback(
     quality_rating: int | None,
     improvement_suggestions: str | None,
     tool_wins: list[dict] | None = None,
+    *,
+    identity: str | None = None,
 ) -> dict[str, object]:
     """Store a new AI feedback entry with status='pending'.
+
+    identity: the SERVER-derived caller identity (REST: per-user key id or
+    client IP). Defaults to request_context.current_identity() — the MCP
+    server sets it per tool call; unset means the shared 'anonymous' bucket.
+    Stored in the identity column and keyed for AI_FEEDBACK_DAILY_CAP.
+    client_id is a self-asserted free-text label only; it attributes nothing.
 
     tool_wins: [{tool, finding, symbol_id?}] — attribute each finding to the
     tool that produced it so per-tool value can be measured across reviews.
     """
+    if not identity:
+        from app.core.request_context import current_identity
+
+        identity = current_identity()
+    client_id = (client_id or "")[:200] or None
     results_used = list(results_used or [])[:MAX_RESULTS_USED]
     fabricated, unverified = _validate_results_used(results_used)
     if unverified:
@@ -180,6 +216,7 @@ def submit_feedback(
             if not (isinstance(r, dict) and r.get("symbol_id") in dropped)
         ]
     if fabricated:
+        _count_rejection("fabricated_symbols")
         return {
             "status": "rejected",
             "reason": (
@@ -195,18 +232,39 @@ def submit_feedback(
 
     with _connect() as conn:
         with conn.cursor() as cur:
+            # Serialize this identity's submissions so count-then-insert is
+            # atomic — concurrent requests can't all slip under the cap.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ai_feedback:{identity}",))
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n FROM ai_feedback
+                WHERE identity = %s AND created_at > NOW() - INTERVAL '24 hours'
+                """,
+                (identity,),
+            )
+            if cur.fetchone()["n"] >= AI_FEEDBACK_DAILY_CAP:
+                logger.warning("AI feedback cap reached for identity=%s — dropping submission", identity)
+                _count_rejection("rate_limited")
+                return {
+                    "status": "rejected",
+                    "reason": (
+                        f"daily limit of {AI_FEEDBACK_DAILY_CAP} feedback submissions per caller "
+                        "reached — retry after 24h"
+                    ),
+                }
             cur.execute(
                 """
                 INSERT INTO ai_feedback (
-                    feedback_id, client_id, pr_context, tools_called,
+                    feedback_id, client_id, identity, pr_context, tools_called,
                     results_used, results_expected, quality_rating,
                     improvement_suggestions, status, created_at, tool_wins
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)
                 RETURNING id
                 """,
                 (
                     feedback_id,
                     client_id,
+                    identity,
                     pr_context,
                     json.dumps(tools_called),
                     json.dumps(results_used),
@@ -226,8 +284,8 @@ def submit_feedback(
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
     logger.info(
-        "AI feedback submitted: id=%s client=%s rating=%s tools=%d",
-        feedback_id, client_id, quality_rating, len(tools_called),
+        "AI feedback submitted: id=%s identity=%s label=%s rating=%s tools=%d",
+        feedback_id, identity, client_id, quality_rating, len(tools_called),
     )
     return {
         "feedback_id": feedback_id,

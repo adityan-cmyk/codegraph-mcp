@@ -5,8 +5,8 @@ exposition format at GET /api/metrics (bearer-token protected like all /api
 routes; Prometheus sends the token from its scrape config).
 
 Covers: API request latency, MCP tool calls + latency, semantic search,
-build progress/duration, feedback gate (decision model) latency + verdicts,
-feedback submissions, emails, index freshness, and graph size.
+build progress/duration, feedback gate (decision model) latency + verdicts
+(incl. deferred_unavailable), feedback submissions + rejections, emails, index freshness, and graph size.
 """
 
 from prometheus_client import (
@@ -75,6 +75,15 @@ GATE_VERDICTS = Counter(
 FEEDBACK_SUBMISSIONS = Counter(
     "feedback_submissions_total",
     "AI feedback submissions received",
+)
+
+# Feedback dropped before it can move a weight. kind=vote (search feedback
+# votes): duplicate | rate_limited | unknown_symbol | pseudo_symbol.
+# kind=ai_feedback (submit_ai_feedback): rate_limited | fabricated_symbols.
+FEEDBACK_REJECTED = Counter(
+    "feedback_rejected_total",
+    "Feedback submissions/votes rejected before storage",
+    ["kind", "reason"],
 )
 
 FEEDBACK_CLASSIFICATIONS = Counter(

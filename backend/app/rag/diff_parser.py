@@ -54,6 +54,56 @@ _ADDED_LINE = re.compile(r"^\+(?!\+)")
 _DELETED_LINE = re.compile(r"^-(?!-)")
 
 
+def _language_adapters() -> list:
+    """Non-Rust adapters of the active languages (CODEGRAPH_LANGUAGES).
+    Empty for the default rust-only setting, so Rust diffs parse exactly as
+    before and non-.rs files stay ignored."""
+    try:
+        from app.rag.languages import active_languages, get_adapter
+
+        return [get_adapter(lang) for lang in active_languages() if lang != "rust"]
+    except Exception:
+        logger.debug("language adapters unavailable for diff parsing", exc_info=True)
+        return []
+
+
+def _adapter_for(path: str | None, adapters: list):
+    if not path:
+        return None
+    for adapter in adapters:
+        if adapter.handles(path):
+            return adapter
+    return None
+
+
+_GENERIC_TYPE_WORDS = re.compile(r"\b(class|interface|enum|record|type|struct|trait)\s+[A-Za-z_$]")
+
+
+def _generic_symbol_type(decl_line: str) -> str:
+    m = _GENERIC_TYPE_WORDS.search(decl_line or "")
+    if not m:
+        return "function"
+    return "struct" if m.group(1) == "record" else m.group(1)
+
+
+def _classify_generic(name: str, added_decl: str | None, deleted_decl: str | None, in_body: bool) -> dict[str, object]:
+    """Change classification for adapter languages from declaration lines."""
+    symbol_type = _generic_symbol_type(added_decl or deleted_decl or "")
+    if added_decl and not deleted_decl:
+        return {"change_type": "new", "symbol_type": symbol_type, "details": f"New {symbol_type} '{name}' added"}
+    if deleted_decl and not added_decl:
+        return {"change_type": "deleted", "symbol_type": symbol_type,
+                "details": f"{symbol_type.capitalize()} '{name}' removed"}
+    if added_decl and deleted_decl and " ".join(added_decl.split()) != " ".join(deleted_decl.split()):
+        return {
+            "change_type": "signature_change",
+            "symbol_type": symbol_type,
+            "details": f"Declaration changed — callers may need updating. Old: {deleted_decl[:100]} → New: {added_decl[:100]}",
+        }
+    return {"change_type": "body_only", "symbol_type": symbol_type,
+            "details": f"{symbol_type.capitalize()} '{name}' body modified (no signature change)"}
+
+
 def _classify_change(symbol_name: str, added_lines: list[str], deleted_lines: list[str], symbol_type: str) -> dict[str, object]:
     """Classify what kind of change happened to a symbol.
 
@@ -143,6 +193,39 @@ def _classify_change(symbol_name: str, added_lines: list[str], deleted_lines: li
     }
 
 
+def _scan_generic_line(line, current_file, adapter, hunk_context_fn, body_modified,
+                       added_symbols, deleted_symbols, added_by_file, deleted_by_file, decl_lines,
+                       generic_names, generic_added_decl, generic_deleted_decl) -> None:
+    """One diff line of an adapter-language file: declarations via the
+    adapter's diff_decl_patterns, in-body edits via the hunk header."""
+    is_add = bool(_ADDED_LINE.match(line))
+    is_del = bool(_DELETED_LINE.match(line))
+    if not (is_add or is_del):
+        return
+    content = line[1:]
+    names = []
+    for pattern in adapter.diff_decl_patterns:
+        m = pattern.search(content)
+        if m:
+            name = next((g for g in m.groups() if g), None)
+            if name and name not in names:
+                names.append(name)
+    if hunk_context_fn and hunk_context_fn not in names:
+        body_modified.add(hunk_context_fn)
+        generic_names.add(hunk_context_fn)
+    for name in names:
+        generic_names.add(name)
+        decl_lines.setdefault((current_file, name), content.strip())
+        if is_add:
+            added_symbols.add(name)
+            added_by_file.setdefault(current_file, set()).add(name)
+            generic_added_decl.setdefault(name, content.strip())
+        else:
+            deleted_symbols.add(name)
+            deleted_by_file.setdefault(current_file, set()).add(name)
+            generic_deleted_decl.setdefault(name, content.strip())
+
+
 def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
     """Parse a unified git diff and extract symbol names with change classification.
 
@@ -179,6 +262,13 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
     added_lines_by_file: dict[str, list[str]] = {}
     deleted_lines_by_file: dict[str, list[str]] = {}
 
+    # non-Rust languages (only when CODEGRAPH_LANGUAGES enables them)
+    lang_adapters = _language_adapters()
+    file_adapter = None
+    generic_names: set[str] = set()
+    generic_added_decl: dict[str, str] = {}
+    generic_deleted_decl: dict[str, str] = {}
+
     for line in lines:
         if line.startswith("--- a/"):
             pending_rename_from = line[6:]
@@ -195,6 +285,7 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
         if line.startswith("+++ /dev/null"):
             # Pure deletion — the pending --- a/ path IS the file.
             current_file = pending_rename_from
+            file_adapter = _adapter_for(current_file, lang_adapters) if lang_adapters else None
             pending_rename_from = None
             in_hunk = False
             continue
@@ -204,6 +295,7 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
                 renamed_files[pending_rename_from] = new_path
             pending_rename_from = None
             current_file = new_path
+            file_adapter = _adapter_for(current_file, lang_adapters) if lang_adapters else None
             in_hunk = False
             continue
         if line.startswith("@@"):
@@ -217,8 +309,19 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
             # pub/async fns, which is most of a Rust codebase
             fn_match = re.search(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", ctx)
             hunk_context_fn = fn_match.group(1) if fn_match else None
+            if file_adapter is not None:
+                hunk_context_fn = None
+                if file_adapter.hunk_context_pattern is not None:
+                    cm = file_adapter.hunk_context_pattern.search(ctx)
+                    if cm:
+                        hunk_context_fn = next((g for g in cm.groups() if g), None)
             continue
         if not in_hunk:
+            continue
+        if file_adapter is not None:
+            _scan_generic_line(line, current_file, file_adapter, hunk_context_fn, body_modified,
+                               added_symbols, deleted_symbols, added_by_file, deleted_by_file, decl_lines,
+                               generic_names, generic_added_decl, generic_deleted_decl)
             continue
         if current_file and not current_file.endswith(".rs"):
             continue
@@ -252,6 +355,7 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
     modified_symbols = added_symbols & deleted_symbols
     added_symbols -= modified_symbols
     deleted_symbols -= modified_symbols
+    rust_names = {name for (f, name) in decl_lines if not (f and _adapter_for(f, lang_adapters))} if generic_names else set()
 
     # Fn-level renames: pair a deleted decl with an added decl in the same
     # file — one-old-one-new is the common case; otherwise greedily match by
@@ -298,6 +402,10 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
 
     change_details: dict[str, dict] = {}
     for name in all_added:
+        if name in generic_names and name not in rust_names:
+            change_details[name] = _classify_generic(
+                name, generic_added_decl.get(name), generic_deleted_decl.get(name), name in body_modified)
+            continue
         symbol_type = "function"
         for l in all_added_lines + all_deleted_lines:
             if _RUST_STRUCT_PATTERN.search(l) and name in l:
@@ -315,7 +423,7 @@ def extract_symbols_from_diff(diff_text: str) -> dict[str, object]:
     for name in deleted_symbols:
         change_details[name] = {
             "change_type": "deleted",
-            "symbol_type": "unknown",
+            "symbol_type": _generic_symbol_type(generic_deleted_decl.get(name, "")) if name in generic_names else "unknown",
             "details": f"Symbol '{name}' appears to be fully removed from the diff",
         }
 
@@ -360,18 +468,26 @@ def resolve_diff_symbols(diff_text: str, graph_index) -> dict[str, object]:
     # Diff-scoped resolution: a symbol name resolves ONLY against modules that
     # the diff actually touches. Resolving globally attached 5 same-named
     # symbols from unrelated files to every diff — pure phantom impact.
+    lang_adapters = _language_adapters()
+
     def _file_to_module(f: str) -> str:
+        adapter = _adapter_for(f, lang_adapters) if not f.endswith(".rs") else None
+        if adapter is not None:
+            return adapter.module_path_for(f)
         parts = [p for p in f.removesuffix(".rs").split("/") if p != "src"]
         return "::".join(parts)
 
+    def _is_indexed(f: str) -> bool:
+        return f.endswith(".rs") or (bool(lang_adapters) and _adapter_for(f, lang_adapters) is not None)
+
     changed_modules_set = {
-        _file_to_module(f) for f in extraction.get("changed_files", []) if f.endswith(".rs")
+        _file_to_module(f) for f in extraction.get("changed_files", []) if _is_indexed(f)
     }
     # Renamed files: the index holds the OLD path's symbol ids — scope to
     # both modules so resolution hits master, not phantom "new" symbols.
     renamed_files = extraction.get("renamed_files", {}) or {}
     for old_path in renamed_files:
-        if old_path.endswith(".rs"):
+        if _is_indexed(old_path):
             changed_modules_set.add(_file_to_module(old_path))
 
     def _in_changed_module(symbol_id: str) -> bool:

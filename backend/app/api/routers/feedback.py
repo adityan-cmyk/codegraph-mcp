@@ -63,7 +63,7 @@ def _caller_identity(request: Request) -> str:
 
 
 @router.post("/ai")
-def submit_ai_feedback(req: AIFeedbackRequest) -> dict[str, object]:
+def submit_ai_feedback(req: AIFeedbackRequest, request: Request) -> dict[str, object]:
     """Submit post-analysis feedback from an external AI agent.
 
     This is the main endpoint for opencode clients to report what they thought
@@ -71,7 +71,9 @@ def submit_ai_feedback(req: AIFeedbackRequest) -> dict[str, object]:
     with status='pending' and later evaluated by the quality gate.
 
     Fields:
-    - client_id: identifier for the opencode client (optional)
+    - client_id: free-text label for the opencode client (optional) — NOT an
+      identity; attribution and the per-caller daily cap use the per-user key
+      id or client address
     - pr_context: PR title or URL being reviewed (optional)
     - tools_called: list of {tool, args, result_summary} — what was called
     - results_used: list of {symbol_id, file_path, helpful, notes} — what was used
@@ -81,6 +83,7 @@ def submit_ai_feedback(req: AIFeedbackRequest) -> dict[str, object]:
     """
     return ai_feedback_store.submit_feedback(
         client_id=req.client_id,
+        identity=_caller_identity(request),
         pr_context=req.pr_context,
         tools_called=[t.model_dump() for t in req.tools_called],
         results_used=[r.model_dump() for r in req.results_used],

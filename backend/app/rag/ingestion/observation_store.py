@@ -104,6 +104,21 @@ def get_observation_stats() -> dict[str, int]:
             return {r["kind"]: r["n"] for r in cur.fetchall()}
 
 
+def _extract_for_language(source: str, rel: str, chunks: list[CodeChunk]) -> list[Observation]:
+    """Rust (and SQL, as before) use the Rust detectors; tree-sitter
+    languages use their adapter's patterns (app/rag/languages/warnings.py)."""
+    language = next((c.language for c in chunks if c.language), "rust")
+    if language in ("rust", "sql"):
+        return extract_observations(source, rel, chunks)
+    from app.rag.languages import get_adapter
+
+    try:
+        return get_adapter(language).extract_observations(source, rel, chunks)
+    except Exception:
+        logger.warning("observation extraction failed for %s (%s)", rel, language, exc_info=True)
+        return []
+
+
 def sync_observations(repository_path, chunks: list[CodeChunk], files: list[str] | None = None,
                       max_workers: int = 8) -> dict[str, int]:
     """Extract + persist observations for the given files (default: all files
@@ -124,7 +139,8 @@ def sync_observations(repository_path, chunks: list[CodeChunk], files: list[str]
             source = path.read_text(errors="replace")
         except OSError:
             return 0
-        obs = extract_observations(source, rel, by_file.get(rel, []))
+        file_chunks = by_file.get(rel, [])
+        obs = _extract_for_language(source, rel, file_chunks)
         replace_file_observations(rel, obs)
         return len(obs)
 

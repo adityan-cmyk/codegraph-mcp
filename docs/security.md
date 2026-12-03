@@ -18,7 +18,7 @@ Supply chain, hardening, access control, and admin surfaces for codegraph-mcp.
 |---|---|
 | **pip hash-pinning** | `requirements.txt` generated with `pip-compile --generate-hashes`, installed with `--require-hashes` |
 | **Rust toolchain** | Backend image: `cargo` from Debian apt (signed repo). `generate-scip.sh` gets rust-analyzer via `rustup component add` (checked against the channel manifest); `semver-checks.sh` builds cargo-semver-checks with `cargo install --locked` (crates.io checksums). No unverified binary downloads |
-| **Model preload** | Embedding model `BAAI/bge-base-en-v1.5` downloaded at build time — **not** revision-pinned or hash-checked (latest hub revision at build) |
+| **Model preload** | Embedding model `BAAI/bge-base-en-v1.5` downloaded at build time, pinned to hub revision `EMBED_MODEL_REVISION` (a commit sha) — files are not separately hash-checked |
 | **Optional deps** | `langfuse` is outside the hash-locked requirements, so it is opt-in (`--build-arg INSTALL_LANGFUSE=true`); the default image is hash-verified only |
 | **Image tags** | Third-party images pinned to explicit version tags (no `:latest`); postgres/redis/neo4j track a major version |
 | **SBOM** | Syft SPDX SBOM per image build — CI on the `oncall-assistant` branch only |

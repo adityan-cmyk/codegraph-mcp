@@ -1,12 +1,12 @@
 # codegraph-mcp
 
-A stateless **MCP server** for code dependency graph analysis of Rust codebases — blast radius, semantic search, PR diff analysis, a metal detector for bugs hiding in comments and dead code (TODOs, swallowed errors, stubs), and a reinforcement loop that improves search quality from AI agent feedback. **29 tools: 27 read-only analysis (including a local decision-model tool); the two feedback tools write only to feedback tables.**
+A stateless **MCP server** for code dependency graph analysis of Rust codebases (plus Python, Java, and TypeScript/React when enabled — see [Languages](#languages)) — blast radius, semantic search, PR diff analysis, a metal detector for bugs hiding in comments and dead code (TODOs, swallowed errors, stubs), and a reinforcement loop that improves search quality from AI agent feedback. **29 tools: 27 read-only analysis (including a local decision-model tool); the two feedback tools write only to feedback tables.**
 
 Since gen-9 the graph is **SCIP-refined**: a rust-analyzer index supplies type-resolved edges (trait dispatch, imports, cross-module calls) wherever available, and every edge carries its provenance (`scip` vs `regex`).
 
 > **Note:** the full on-call assistant (incident lifecycle, LLM agent, chat, eval suites) lives on the [`oncall-assistant`](../../tree/oncall-assistant) branch. This branch is the MCP server only.
 
-**Documentation:** [docs/tools.md](docs/tools.md) — tool reference (generated table + usage guide) · [docs/operations.md](docs/operations.md) — runbooks and internals · [docs/security.md](docs/security.md) — hardening, access control, admin surfaces · [startup.md](startup.md) — from-scratch setup · [AGENTS.md](AGENTS.md) — PR-review workflow for AI agents
+**Documentation:** [docs/tools.md](docs/tools.md) — tool reference (generated table + usage guide) · [docs/languages.md](docs/languages.md) — Python/Java/TypeScript support, symbol ids, per-language SCIP · [docs/operations.md](docs/operations.md) — runbooks and internals · [docs/security.md](docs/security.md) — hardening, access control, admin surfaces · [startup.md](startup.md) — from-scratch setup · [AGENTS.md](AGENTS.md) — PR-review workflow for AI agents
 
 ---
 
@@ -87,6 +87,29 @@ docker compose up -d
 - Per-user keys: Grafana → **Overview** dashboard → **User keys** form (needs the admin panel token; keys are stored hashed)
 
 ---
+
+## Languages
+
+Rust is the default, and its output is unchanged. To index other languages,
+set `CODEGRAPH_LANGUAGES`:
+
+```bash
+CODEGRAPH_LANGUAGES=rust                  # default
+CODEGRAPH_LANGUAGES=python,typescript     # explicit list: rust, python, java, typescript (.ts/.tsx/.js/.jsx)
+CODEGRAPH_LANGUAGES=auto                  # detect from the files in the repo
+CODEGRAPH_SCIP_LANGUAGES=rust,python      # SCIP-refined edges (default: rust iff SCIP_REFINE_ENABLED)
+SCIP_INDEX_DIR=/scip-data                 # holds index-<lang>.scip (SCIP_INDEX_PATH still wins for rust)
+```
+
+Rust is parsed by the existing regex extractor. Python, Java, and TypeScript
+are parsed with tree-sitter (`tree-sitter-language-pack`). Every language
+uses the same `<module>::<Name>` id scheme: `acme.billing::Invoice::total`,
+`com.acme::Foo::bar`, `src/components/Button::Button`.
+
+- React components and hooks are detected. A `<Component/>` render becomes a `USES` edge with usage mode `jsx_render`, and a hook call becomes a `CALLS` edge.
+- Test detection, `analyze_pr_diff`, `find_warnings_in_blast_radius`, `resolve_stacktrace`, and `get_crate_graph` work for each language.
+
+Details and known gaps are in [docs/languages.md](docs/languages.md).
 
 ## MCP Server (Stateless)
 

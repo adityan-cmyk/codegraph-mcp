@@ -174,16 +174,29 @@ def query_level_symbol_id(query_text: str) -> str:
     return f"_query_level:{normalize_query(query_text)[:QUERY_LEVEL_KEY_MAX]}"
 
 
+def _count_vote_rejection(reason: str) -> None:
+    try:
+        from app.core.prom_metrics import FEEDBACK_REJECTED
+
+        FEEDBACK_REJECTED.labels(kind="vote", reason=reason).inc()
+    except Exception:
+        logger.debug("non-fatal error swallowed", exc_info=True)
+
+
 def is_known_symbol(symbol_id: str) -> bool:
     """True only if the symbol exists in the graph index. Index errors count
-    as unknown — a vote we can't verify must not move a weight."""
+    as unknown — a vote we can't verify must not move a weight. Only the
+    vote paths call this, so a miss is counted as an unknown_symbol rejection."""
     try:
         from app.rag.retrieval.graph import graph_index
 
-        return bool(graph_index.has_symbol(symbol_id))
+        known = bool(graph_index.has_symbol(symbol_id))
     except Exception:
         logger.debug("symbol existence check failed for %s", symbol_id, exc_info=True)
-        return False
+        known = False
+    if not known:
+        _count_vote_rejection("unknown_symbol")
+    return known
 
 
 def record_feedback(
@@ -211,6 +224,7 @@ def record_feedback(
             "Rejected feedback on pseudo-symbol %s — index artifacts are not rankable",
             symbol_id,
         )
+        _count_vote_rejection("pseudo_symbol")
         return "rejected"
     _ensure_schema()
     fb = 1 if feedback > 0 else -1
@@ -233,6 +247,7 @@ def record_feedback(
                 )
                 if cur.fetchone()["n"] > 0:
                     logger.info("Duplicate vote dropped: identity=%s symbol=%s", identity, symbol_id)
+                    _count_vote_rejection("duplicate")
                     return "duplicate"
                 cur.execute(
                     """
@@ -243,6 +258,7 @@ def record_feedback(
                 )
                 if cur.fetchone()["n"] >= VOTE_DAILY_CAP:
                     logger.warning("Vote cap reached for identity=%s — dropping vote", identity)
+                    _count_vote_rejection("rate_limited")
                     return "rate_limited"
             cur.execute(
                 """

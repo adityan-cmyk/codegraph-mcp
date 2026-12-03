@@ -116,6 +116,6 @@ Shows how many symbols are boosted/penalized from accumulated feedback.
 ## Notes
 
 - The MCP server is **stateless** — no session required. You can call `tools/list` and `tools/call` directly.
-- The graph indexes a Rust codebase. Symbol IDs use `::` paths (e.g. `crates::catalog::client::CatalogClient`).
+- The graph indexes a Rust codebase by default. Python, Java, and TypeScript/React are opt-in via `CODEGRAPH_LANGUAGES` (see `docs/languages.md`). Symbol IDs use `::` paths in every language — `crates::catalog::client::CatalogClient` (rust), `acme.billing.service::BillingService::charge` (python), `com.acme.billing::InvoiceService::total` (java), `src/components/Button::Button` (typescript).; `get_blast_radius(usage_modes_filter=["jsx_render"])` lists what renders a React component.
 - All 29 tools are available at `http://<host-ip>:8002/mcp` via MCP JSON-RPC.
 - The feedback API is at `http://<host-ip>:8000/api/feedback/`.

@@ -1,3 +1,14 @@
+# Lock with scripts/lock-requirements.sh (pip-compile --generate-hashes inside
+# python:3.12-slim) — never hand-edit requirements.txt.
+#
+# CPU-only torch: the PyTorch CPU index serves torch==X+cpu wheels for
+# linux x86_64 and aarch64 with NO nvidia-*/triton/cuda-* dependencies (the
+# PyPI torch wheel pulls several GB of CUDA libraries this service never uses).
+# PyPI stays the primary index; the +cpu local version exists only on the
+# PyTorch index, and every file is hash-pinned in the lock.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.13.0+cpu
+
 fastapi>=0.140.0
 starlette>=1.3.1
 uvicorn[standard]
@@ -13,3 +24,9 @@ transformers>=5.3.0
 neo4j
 pytest>=9.0.3
 prometheus_client
+# imported directly by app code (was only transitive via weaviate-client/hf-hub)
+httpx>=0.28.1
+# multi-language parsing. NOTE: tree-sitter-language-pack 1.x downloads each
+# grammar on first use (not hash-locked) — prefetch at image build time.
+tree-sitter==0.27.0
+tree-sitter-language-pack==1.28.0

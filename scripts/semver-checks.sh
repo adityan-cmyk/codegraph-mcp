@@ -11,9 +11,10 @@
 #
 # cargo-semver-checks is built with `cargo install --locked` from crates.io
 # (source checksums verified against the registry index) — no prebuilt binary
-# is downloaded. Pin it with SEMVER_CHECKS_VERSION=x.y.z; it must support the
-# rustdoc JSON format of the stable toolchain used below. The semver-cache
-# volume keeps the build between runs.
+# is downloaded. SEMVER_CHECKS_VERSION (default below) must support the rustdoc
+# JSON format of the toolchain in RUST_IMAGE: 0.52.0 (MSRV 1.93) is the first
+# release published after Rust 1.100 — bump the two together. The semver-cache volume
+# keeps the build between runs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +22,11 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 . "$SCRIPT_DIR/common.sh"
 : "${CODEBASE_REPO_PATH:=$(env_get CODEBASE_REPO_PATH "$PROJECT_ROOT/.env")}"
-SEMVER_CHECKS_VERSION="${SEMVER_CHECKS_VERSION:-}"
+SEMVER_CHECKS_VERSION="${SEMVER_CHECKS_VERSION:-0.52.0}"
+# Pinned image + toolchain (was the floating rust:1-bookworm + `rustup update
+# stable`): a new stable can change the rustdoc JSON format and break the
+# pinned cargo-semver-checks. Override with RUST_IMAGE=rust:<ver>-bookworm.
+RUST_IMAGE="${RUST_IMAGE:-rust:1.100.1-bookworm}"
 
 REPO_HOST_PATH="${CODEBASE_REPO_PATH:?set CODEBASE_REPO_PATH in .env}"
 BASELINE="${1:-HEAD~30}"
@@ -38,28 +43,22 @@ docker run --rm \
   -e HEAD_REV="$HEAD_REV" \
   -e SEMVER_CHECKS_VERSION="$SEMVER_CHECKS_VERSION" \
   -w /work \
-  rust:1-bookworm \
+  "$RUST_IMAGE" \
   bash -euo pipefail -c '
     set -x
     git config --global --add safe.directory "*"
     git clone --quiet /source /work/repo
     cd /work/repo
 
-    # their deps can require a newer stable than the image ships
-    # (aws-types needed 1.94.1 when the image had 1.94.0)
-    for attempt in 1 2 3; do
-      if rustup update stable 2>&1 | tail -1; then break; fi
-      echo "rustup update failed (attempt $attempt/3)" >&2; sleep 20
-    done
-    rustup default stable
-    # the repo pins 1.94.0 via rust-toolchain.toml but its current deps
-    # need newer (aws-types requires 1.94.1+) — env override wins
-    export RUSTUP_TOOLCHAIN=stable
+    # use the image toolchain, not the repo rust-toolchain.toml (its pin can
+    # lag what current deps need, e.g. aws-types required 1.94.1+ under a
+    # 1.94.0 pin) — env override wins over the toolchain file
+    export RUSTUP_TOOLCHAIN="$(rustup default | cut -d" " -f1)"
 
     # checksum-verified source build (see header); cached in /cache/install/bin
     export PATH="/cache/install/bin:$PATH"
     for attempt in 1 2 3; do
-      if cargo install --locked cargo-semver-checks ${SEMVER_CHECKS_VERSION:+--version "$SEMVER_CHECKS_VERSION"}; then break; fi
+      if cargo install --locked cargo-semver-checks --version "$SEMVER_CHECKS_VERSION"; then break; fi
       echo "cargo-semver-checks install failed (attempt $attempt/3)" >&2; sleep 20
     done
 

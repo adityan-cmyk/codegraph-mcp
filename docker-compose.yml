@@ -151,6 +151,9 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       SCIP_REFINE_ENABLED: "${SCIP_REFINE_ENABLED:-false}"
       SCIP_INDEX_PATH: "/scip-data/index.scip"
+      SCIP_INDEX_DIR: "/scip-data"
+      CODEGRAPH_LANGUAGES: "${CODEGRAPH_LANGUAGES:-rust}"
+      CODEGRAPH_SCIP_LANGUAGES: "${CODEGRAPH_SCIP_LANGUAGES:-}"
       INDEX_METADATA_BACKEND: postgres
       CLIENT_TOKENS_BACKEND: postgres
       SEMANTIC_INDEX_BACKEND: weaviate

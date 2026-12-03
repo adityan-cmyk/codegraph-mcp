@@ -73,9 +73,10 @@ _CAPABILITIES = {"tools": {"listChanged": True}, "prompts": {"listChanged": Fals
 
 # Bump on ANY breaking response-shape change (field removed/renamed, type
 # changed). Additive changes bump the minor. Agents can pin against this.
-TOOL_SCHEMA_VERSION = "1.2.0"
+# 1.3.0: get_crate_graph.language, new warning kinds, multi-language stacktraces
+TOOL_SCHEMA_VERSION = "1.3.0"
 
-_PR_REVIEW_PROMPT = """You are reviewing a pull request against a Rust codebase using the oncall-graph MCP tools. Work through this sequence and report findings with file:line references:
+_PR_REVIEW_PROMPT = """You are reviewing a pull request against the indexed codebase (Rust by default; Python, Java, and TypeScript/React when enabled via CODEGRAPH_LANGUAGES) using the oncall-graph MCP tools. Work through this sequence and report findings with file:line references:
 
 1. VERIFY THE INDEX — call get_index_meta. If the commit is more than ~50 commits behind HEAD, say so and weigh your confidence accordingly.
 2. PARSE THE DIFF — call analyze_pr_diff with the full git diff text. It classifies changes (new/signature_change/body_only/deleted) and resolves them to symbol ids.
@@ -548,7 +549,7 @@ _TOOLS: dict[str, Any] = {
                 },
                 "kinds": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["todo", "fixme", "hack", "xxx", "commented_code", "error_swallow", "fail_open", "stub_fn", "unsafe_block", "ffi_boundary", "panic_path", "unwrap_density"]},
+                    "items": {"type": "string", "enum": ["todo", "fixme", "hack", "xxx", "commented_code", "error_swallow", "fail_open", "stub_fn", "unsafe_block", "ffi_boundary", "panic_path", "unwrap_density", "dropped_future", "error_mask", "constant_return", "broad_except", "suppressed_warning", "type_escape"]},
                     "description": "Filter by warning kind (default: all)",
                 },
             },
@@ -563,7 +564,7 @@ _TOOLS: dict[str, Any] = {
             "properties": {
                 "stacktrace": {
                     "type": "string",
-                    "description": "Raw stacktrace or log text containing file.rs:line frames",
+                    "description": "Raw stacktrace or log text: Rust file.rs:line frames, Python tracebacks, Java 'at pkg.Cls.m(Cls.java:N)', JS/TS 'at fn (file.ts:L:C)' (non-Rust formats when that language is indexed)",
                 },
                 "include_neighborhood": {
                     "type": "boolean",
@@ -603,7 +604,12 @@ _TOOLS: dict[str, Any] = {
             "properties": {
                 "crate": {
                     "type": "string",
-                    "description": "Optional crate name (e.g. 'common') for a single-crate view; omit for the workspace summary",
+                    "description": "Optional crate/package name (e.g. 'common') for a single-unit view; omit for the workspace summary",
+                },
+                "language": {
+                    "type": "string",
+                    "enum": ["", "rust", "python", "java", "typescript"],
+                    "description": "Optional: manifest graph to read — rust (Cargo, default), python (pyproject/setup.cfg), java (Maven/Gradle), typescript (package.json workspaces)",
                 },
             },
             "required": [],

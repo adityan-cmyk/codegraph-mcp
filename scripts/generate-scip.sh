@@ -26,6 +26,9 @@ mkdir -p "$OUT_DIR"
 
 REPO_HOST_PATH="${CODEBASE_REPO_PATH:?set CODEBASE_REPO_PATH in .env}"
 REV="${1:-}"
+# Pinned image (not the floating rust:1-bookworm) so rustup/cargo/git in the
+# container don't change under us. Override with RUST_IMAGE=rust:<ver>-bookworm.
+RUST_IMAGE="${RUST_IMAGE:-rust:1.100.1-bookworm}"
 
 docker run --rm \
   -v "$REPO_HOST_PATH:/source:ro" \
@@ -34,7 +37,7 @@ docker run --rm \
   -e CARGO_HOME=/cache/cargo \
   -e REV="$REV" \
   -w /work \
-  rust:1-bookworm \
+  "$RUST_IMAGE" \
   bash -euo pipefail -c '
     set -x
 

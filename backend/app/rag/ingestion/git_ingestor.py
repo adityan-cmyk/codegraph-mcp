@@ -42,13 +42,23 @@ def get_last_indexed_commit() -> str:
     return snapshot.last_indexed_commit if snapshot else ""
 
 
-def parse_name_status(output: str) -> tuple[list[str], list[str]]:
-    """Parse `git diff --name-status -z` output into (changed, deleted) .rs paths.
+def _source_filter(repository_path=None):
+    """Enabled-language source predicate (CODEGRAPH_LANGUAGES; default .rs)."""
+    from app.rag.languages import source_path_filter
+
+    return source_path_filter(repository_path)
+
+
+def parse_name_status(output: str, is_source=None) -> tuple[list[str], list[str]]:
+    """Parse `git diff --name-status -z` output into (changed, deleted) source
+    paths of the enabled languages (default: .rs).
 
     A rename (R) or copy (C) record carries old and new paths: the new path
     is changed, and for R the OLD path is deleted. `--name-only` listed only
     the new path, so a renamed file's symbols lingered under the old path.
     """
+    if is_source is None:
+        is_source = _source_filter()
     changed: list[str] = []
     deleted: list[str] = []
     fields = output.split("\0")
@@ -63,14 +73,14 @@ def parse_name_status(output: str) -> tuple[list[str], list[str]]:
             old_path = fields[i] if i < len(fields) else ""
             new_path = fields[i + 1] if i + 1 < len(fields) else ""
             i += 2
-            if kind == "R" and old_path.endswith(".rs"):
+            if kind == "R" and is_source(old_path):
                 deleted.append(old_path)
-            if new_path.endswith(".rs"):
+            if is_source(new_path):
                 changed.append(new_path)
             continue
         path = fields[i] if i < len(fields) else ""
         i += 1
-        if not path.endswith(".rs"):
+        if not is_source(path):
             continue
         if kind == "D":
             deleted.append(path)
@@ -96,7 +106,7 @@ def get_changed_and_deleted_files(from_commit: str, repository_path: str | None 
     )
     if result.returncode != 0:
         raise RuntimeError(f"git diff failed: {result.stderr.strip()}")
-    return parse_name_status(result.stdout)
+    return parse_name_status(result.stdout, _source_filter(repo_path))
 
 
 def get_changed_files(from_commit: str, repository_path: str | None = None) -> list[str]:
@@ -345,8 +355,9 @@ def get_co_change_pairs(days: int = 30, repository_path: str | None = None, min_
     ship together usually need reviewing together.
     """
     pair_counts: dict[tuple[str, str], int] = {}
+    is_source = _source_filter(repository_path)
     for commit in get_recent_history(days, repository_path):
-        files = sorted({f for f in commit.get("files") or [] if f.endswith(".rs")})
+        files = sorted({f for f in commit.get("files") or [] if is_source(f)})
         for i, a in enumerate(files):
             for b in files[i + 1:]:
                 pair_counts[(a, b)] = pair_counts.get((a, b), 0) + 1
@@ -360,10 +371,11 @@ def get_ownership(days: int = 30, repository_path: str | None = None) -> dict[st
     concentrated, review bottlenecked.
     """
     author_counts: dict[str, dict[str, int]] = {}
+    is_source = _source_filter(repository_path)
     for commit in get_recent_history(days, repository_path):
         author = commit.get("author") or "unknown"
         for f in commit.get("files") or []:
-            if not f.endswith(".rs"):
+            if not is_source(f):
                 continue
             author_counts.setdefault(f, {})
             author_counts[f][author] = author_counts[f].get(author, 0) + 1
@@ -383,8 +395,9 @@ def get_ownership(days: int = 30, repository_path: str | None = None) -> dict[st
 def get_file_churn(days: int = 30, repository_path: str | None = None) -> dict[str, int]:
     """Commit count per file over the last N days."""
     churn: dict[str, int] = {}
+    is_source = _source_filter(repository_path)
     for commit in get_recent_history(days, repository_path):
         for f in commit["files"]:
-            if f.endswith(".rs"):
+            if is_source(f):
                 churn[f] = churn.get(f, 0) + 1
     return churn

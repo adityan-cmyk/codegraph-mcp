@@ -106,6 +106,20 @@ class Settings(BaseSettings):
     scip_refine_enabled: bool = False
     scip_index_path: str = ""
 
+    # Multi-language indexing (docs/languages.md). CODEGRAPH_LANGUAGES: comma
+    # list of rust,python,java,typescript (typescript covers .js/.jsx/.tsx) or
+    # "auto" to detect from the files present. Default "rust" = historical
+    # behavior, byte-for-byte. Plain str (not list) so "rust,python" isn't
+    # JSON-decoded by pydantic-settings.
+    codegraph_languages: str = "rust"
+    # Languages whose edges get SCIP refinement. Empty = "rust" when
+    # SCIP_REFINE_ENABLED, else none. "none" disables explicitly.
+    codegraph_scip_languages: str = ""
+    # Directory holding index-<lang>.scip files (index-rust.scip,
+    # index-python.scip, index-java.scip, index-typescript.scip).
+    # SCIP_INDEX_PATH still wins for rust (legacy single-index setups).
+    scip_index_dir: str = ""
+
     # SMTP notifications
     smtp_host: str | None = None
     smtp_port: int = 587
