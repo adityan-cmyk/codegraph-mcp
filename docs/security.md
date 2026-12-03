@@ -20,14 +20,25 @@ Supply chain, hardening, access control, and admin surfaces for codegraph-mcp.
 | **Rust toolchain** | Backend image: `cargo` from Debian apt (signed repo). `generate-scip.sh` gets rust-analyzer via `rustup component add` (checked against the channel manifest); `semver-checks.sh` builds cargo-semver-checks with `cargo install --locked` (crates.io checksums). No unverified binary downloads |
 | **Model preload** | Embedding model `BAAI/bge-base-en-v1.5` downloaded at build time, pinned to hub revision `EMBED_MODEL_REVISION` (a commit sha) — files are not separately hash-checked |
 | **Optional deps** | `langfuse` is outside the hash-locked requirements, so it is opt-in (`--build-arg INSTALL_LANGFUSE=true`); the default image is hash-verified only |
-| **Image tags** | Third-party images pinned to explicit version tags (no `:latest`); postgres/redis/neo4j track a major version |
-| **SBOM** | Syft SPDX SBOM per image build — CI on the `oncall-assistant` branch only |
-| **Image signing** | Cosign keyless signing — CI on the `oncall-assistant` branch only |
-| **Dependency audit** | `pip-audit` — CI on the `oncall-assistant` branch only |
-| **Secret scanning** | Gitleaks on every push/PR — CI on the `oncall-assistant` branch only |
-| **Container scanning** | Trivy filesystem + image scans — CI on the `oncall-assistant` branch only |
+| **Image tags** | Third-party images pinned to explicit version tags (no `:latest`); postgres/redis/neo4j track a major version. Renovate (`renovate.json`, `docker:pinDigests`) adds and refreshes `@sha256` digest pins in `docker-compose.yml` and both Dockerfiles; datastore majors are never bumped automatically |
+| **Dependency updates** | Renovate, weekly: minor/patch/digest updates grouped into one PR, majors need dashboard approval. Python: the `pip-compile` manager edits `backend/requirements.in` and re-runs the lock file's header command so `requirements.txt` hashes are regenerated in the same PR; CI `lock-check` (the real lock script, linux container + CUDA guard) must pass — if it does not, re-run `./scripts/lock-requirements.sh` on the PR branch. `torch` (`+cpu` from the PyTorch index) is excluded and bumped manually with `--upgrade-package torch`. No Dependabot |
+| **SBOM** | CI job `image-scan`: syft (`anchore/sbom-action`) SPDX-JSON SBOM of the backend image on every push/PR, uploaded as workflow artifact `sbom-backend.spdx.json` |
+| **Container scanning** | CI job `image-scan`: Trivy image scan (OS + library packages); fails on any **CRITICAL** vulnerability that has a fix (`ignore-unfixed`) |
+| **Dependency audit** | CI job `pip-audit`: `pip-audit --disable-pip --require-hashes` over `backend/requirements.txt` (pins audited as locked; the `+cpu` torch pin has no PyPI advisory record and is reported as skipped) |
+| **Image signing** | CI job `sign-image` (optional): on push to `main` only, after every other job passed, and only when the repository variable `SIGN_IMAGES=true` — pushes `ghcr.io/<owner>/<repo>/backend:<sha>`, signs the digest with cosign keyless (GitHub OIDC → Fulcio, Rekor transparency log) and attaches a signed SPDX SBOM attestation. `id-token: write` / `packages: write` are granted to that job alone |
+| **CI actions** | Every third-party action pinned by commit SHA (resolved from its release tag; tag in the trailing comment), refreshed by Renovate. Workflow token defaults to `contents: read` |
+| **Secret scanning** | Not in this repo's CI — enable GitHub secret scanning / push protection in the repository settings |
 
-> **CI note**: `main` runs GitHub Actions (`.github/workflows/ci.yml`): pinned `ruff` lint and the network-isolated unit suite, actions pinned by commit SHA, read-only token. It is in addition to the on-prem pipeline (unit suite against the candidate image in the deployer, functional smoke after every deploy, automatic rollback to last-good on failure). The SBOM/signing/audit/scan rows above describe the `oncall-assistant` branch's CI, which does not run against this branch's commits.
+Verify a signed image:
+
+```bash
+cosign verify ghcr.io/<owner>/<repo>/backend@sha256:<digest> \
+  --certificate-identity-regexp '^https://github.com/<owner>/<repo>/.github/workflows/ci.yml@refs/heads/main$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign verify-attestation --type spdxjson <same flags> ghcr.io/<owner>/<repo>/backend@sha256:<digest>
+```
+
+> **CI note**: `.github/workflows/ci.yml` runs pinned `ruff` lint, the lock-consistency check, the network-isolated unit suite, and the supply-chain jobs above. It is in addition to the on-prem pipeline (unit suite against the candidate image in the deployer, functional smoke after every deploy, automatic rollback to last-good on failure). The on-prem deployer builds its own image; it does not consume the GHCR image or check its signature.
 
 ### Container Hardening
 

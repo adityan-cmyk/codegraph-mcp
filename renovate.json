@@ -1,0 +1,57 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Dependency updates — see docs/security.md#supply-chain. Python deps: requirements.in is the source; the pip-compile manager re-runs the header command of backend/requirements.txt so the hash lock is regenerated in the same PR. CI lock-check (scripts/lock-requirements.sh, linux container + CUDA guard) must stay green: if it fails on a Renovate PR, re-run ./scripts/lock-requirements.sh locally and push the result.",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests",
+    ":dependencyDashboard",
+    ":semanticCommitTypeAll(chore)"
+  ],
+  "schedule": ["before 6am on monday"],
+  "labels": ["dependencies"],
+  "prConcurrentLimit": 5,
+  "constraints": {
+    "python": "==3.12.*"
+  },
+  "pip-compile": {
+    "managerFilePatterns": ["/(^|/)backend/requirements\\.txt$/"]
+  },
+  "pip_requirements": {
+    "enabled": false
+  },
+  "pip_setup": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "One PR for every non-major update (minor, patch, digest refreshes and pins)",
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+      "groupName": "non-major dependencies",
+      "groupSlug": "non-major"
+    },
+    {
+      "description": "Majors stay one-per-PR and need an explicit dashboard approval",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "torch is pinned to the +cpu local version from the PyTorch CPU index; a PyPI lookup would drop +cpu and pull CUDA. Bump manually: ./scripts/lock-requirements.sh --upgrade-package torch",
+      "matchPackageNames": ["torch"],
+      "enabled": false
+    },
+    {
+      "description": "Locally built image (compose BACKEND_IMAGE default) — not in any registry",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["on-call-assistance-backend"],
+      "enabled": false
+    },
+    {
+      "description": "Datastores track a major on purpose (postgres:16, redis:7, neo4j:5): refresh digests, never jump majors automatically",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres", "redis", "neo4j"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
+}

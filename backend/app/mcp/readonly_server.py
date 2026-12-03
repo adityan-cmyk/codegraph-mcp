@@ -78,7 +78,9 @@ _CAPABILITIES = {"tools": {"listChanged": True}, "prompts": {"listChanged": Fals
 #        aliases), tools/list title/annotations/outputSchema, structuredContent
 #        for tools with an outputSchema, -32602 on unknown/missing arguments,
 #        traverse_graph advertises exclude_shared_state_types
-TOOL_SCHEMA_VERSION = "1.4.0"
+# 1.5.0: analyze_pr_diff.overlay (in-memory post-PR overlay; response gains
+#        an `overlay` section, existing fields unchanged)
+TOOL_SCHEMA_VERSION = "1.5.0"
 
 _PR_REVIEW_PROMPT = """You are reviewing a pull request against the indexed codebase (Rust by default; Python, Java, and TypeScript/React when enabled via CODEGRAPH_LANGUAGES) using the oncall-graph MCP tools. Work through this sequence and report findings with file:line references:
 
@@ -563,6 +565,7 @@ _TOOLS: dict[str, Any] = {
                 "diff_text": {"type": "string", "description": "Full git diff text"},
                 "max_symbols": {"type": "integer", "default": 10, "minimum": 1, "maximum": 30},
                 "pr_mode": {"type": "boolean", "default": True, "description": "Classify removed/added/renamed/modified and resolve removed+renamed against master"},
+                "overlay": {"type": "boolean", "default": True, "description": "Rebuild post-PR files in memory (checkout + diff) to find added/removed symbols, signature changes, and NEW callers the PR introduces"},
             },
             "required": ["diff_text"],
         },

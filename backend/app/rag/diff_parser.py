@@ -599,3 +599,190 @@ def _count_change_types(symbols: list[dict]) -> dict[str, int]:
         ct = s.get("change_type", "unknown")
         counts[ct] = counts.get(ct, 0) + 1
     return counts
+
+
+# ============================================================================
+# Structured unified-diff parsing + a strict pure-Python hunk applier — the
+# PR overlay (app/rag/overlay.py) reconstructs post-PR file contents with it.
+# ============================================================================
+
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+# how far (in lines) a hunk may drift from its stated position, like
+# `git apply` tolerating line offsets — never fuzz: every context and
+# deleted line must still match exactly
+_MAX_HUNK_OFFSET = 200
+
+
+class PatchApplyError(ValueError):
+    """A hunk's context/deleted lines do not match the base file."""
+
+
+class Hunk:
+    __slots__ = ("old_start", "old_count", "new_start", "new_count", "lines")
+
+    def __init__(self, old_start: int, old_count: int, new_start: int, new_count: int) -> None:
+        self.old_start = old_start
+        self.old_count = old_count
+        self.new_start = new_start
+        self.new_count = new_count
+        # (op, text): op is ' ' context, '-' deleted, '+' added
+        self.lines: list[tuple[str, str]] = []
+
+    def old_lines(self) -> list[str]:
+        return [t for op, t in self.lines if op != "+"]
+
+    def new_lines(self) -> list[str]:
+        return [t for op, t in self.lines if op != "-"]
+
+
+class FilePatch:
+    __slots__ = ("old_path", "new_path", "hunks", "is_binary", "is_new", "is_deleted")
+
+    def __init__(self) -> None:
+        self.old_path: str | None = None  # None: file created by the diff
+        self.new_path: str | None = None  # None: file deleted by the diff
+        self.hunks: list[Hunk] = []
+        self.is_binary = False
+        self.is_new = False
+        self.is_deleted = False
+
+    @property
+    def path(self) -> str:
+        return self.new_path or self.old_path or ""
+
+
+def _diff_path(raw: str, prefix: str) -> str | None:
+    raw = raw.split("\t", 1)[0].strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        raw = raw[1:-1]
+    if raw == "/dev/null":
+        return None
+    return raw[len(prefix):] if raw.startswith(prefix) else raw
+
+
+def parse_unified_diff(diff_text: str) -> list[FilePatch]:
+    """`git diff` / unified-diff text -> one FilePatch per file. Hunk bodies
+    are consumed by their header counts, so a deleted line that starts with
+    '-- ' is never mistaken for a file header."""
+    patches: list[FilePatch] = []
+    current: FilePatch | None = None
+    hunk: Hunk | None = None
+    old_left = new_left = 0
+
+    def _start() -> FilePatch:
+        p = FilePatch()
+        patches.append(p)
+        return p
+
+    for line in diff_text.split("\n"):
+        line = line.rstrip("\r")
+        if hunk is not None and (old_left > 0 or new_left > 0):
+            if line.startswith("\\"):
+                continue  # '\ No newline at end of file'
+            op = line[:1] or " "  # an empty line is context whose space was stripped
+            if op not in (" ", "-", "+"):
+                hunk = None  # truncated hunk — fall through to header parsing
+            else:
+                hunk.lines.append((op, line[1:]))
+                if op != "+":
+                    old_left -= 1
+                if op != "-":
+                    new_left -= 1
+                continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("diff --git "):
+            current = _start()
+            hunk = None
+            rest = line[len("diff --git "):]
+            if " b/" in rest:
+                a_part, b_part = rest.rsplit(" b/", 1)
+                current.old_path = _diff_path(a_part, "a/")
+                current.new_path = b_part.strip()
+            continue
+        if line.startswith("--- "):  # an in-progress hunk body was consumed above
+            if current is None or current.hunks:
+                current = _start()
+            current.old_path = _diff_path(line[4:], "a/")
+            if current.old_path is None:
+                current.is_new = True
+            hunk = None
+            continue
+        if line.startswith("+++ "):
+            if current is None:
+                current = _start()
+            current.new_path = _diff_path(line[4:], "b/")
+            if current.new_path is None:
+                current.is_deleted = True
+            continue
+        if current is None:
+            continue
+        if line.startswith("new file mode"):
+            current.is_new = True
+            current.old_path = None
+        elif line.startswith("deleted file mode"):
+            current.is_deleted = True
+        elif line.startswith("rename from "):
+            current.old_path = line[len("rename from "):].strip()
+        elif line.startswith("rename to "):
+            current.new_path = line[len("rename to "):].strip()
+        elif line.startswith("Binary files ") or line.startswith("GIT binary patch"):
+            current.is_binary = True
+        elif line.startswith("@@"):
+            m = _HUNK_HEADER.match(line)
+            if not m:
+                continue
+            hunk = Hunk(int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1),
+                        int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1))
+            current.hunks.append(hunk)
+            old_left, new_left = hunk.old_count, hunk.new_count
+    for p in patches:
+        if p.is_deleted:
+            p.new_path = None
+        if p.is_new:
+            p.old_path = None
+    return [p for p in patches if p.old_path or p.new_path]
+
+
+def _lines_match(src: list[str], pos: int, want: list[str]) -> bool:
+    if pos < 0 or pos + len(want) > len(src):
+        return False
+    return all(src[pos + i].rstrip("\r") == w.rstrip("\r") for i, w in enumerate(want))
+
+
+def apply_hunks(base_text: str, hunks: list[Hunk]) -> tuple[str, int]:
+    """Apply hunks to base_text -> (post_text, max |line offset| used).
+    Raises PatchApplyError when a hunk's context/deleted lines are not found
+    within _MAX_HUNK_OFFSET lines of where the header says they are."""
+    src = base_text.split("\n")
+    if src and src[-1] == "":
+        src.pop()
+    out: list[str] = []
+    cursor = 0
+    drift = 0
+    max_offset = 0
+    for h in hunks:
+        old = h.old_lines()
+        if len(old) != h.old_count or len(h.new_lines()) != h.new_count:
+            raise PatchApplyError(f"hunk @@ -{h.old_start},{h.old_count} is truncated")
+        expected = (h.old_start - 1 if h.old_count > 0 else h.old_start) + drift
+        pos = None
+        for delta in range(_MAX_HUNK_OFFSET + 1):
+            for cand in ((expected,) if delta == 0 else (expected - delta, expected + delta)):
+                if cand >= cursor and _lines_match(src, cand, old):
+                    pos = cand
+                    break
+            if pos is not None:
+                break
+        if pos is None:
+            raise PatchApplyError(
+                f"hunk @@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@ does not match "
+                "the base file (context mismatch — checkout is not the PR's base)"
+            )
+        drift += pos - expected
+        max_offset = max(max_offset, abs(pos - (h.old_start - 1 if h.old_count > 0 else h.old_start)))
+        out.extend(src[cursor:pos])
+        out.extend(h.new_lines())
+        cursor = pos + len(old)
+    out.extend(src[cursor:])
+    return ("\n".join(out) + "\n") if out else "", max_offset

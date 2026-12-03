@@ -109,8 +109,8 @@ def recent_changes_near(symbol_id: str, days: int = 14, include_blast_radius: bo
 # Idea 6: MCP tool chaining — analyze_pr_diff
 # ============================================================================
 
-def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True) -> dict[str, object]:
-    """Analyze a git diff and return changed symbols with blast radius in one call. This is a chained tool that: (1) parses the diff for function/struct/trait names, (2) resolves them against the graph, (3) gets blast radius for each resolved symbol, (4) returns a combined impact report. PR mode (default) classifies every symbol as removed/added/renamed/modified: removed and renamed symbols are resolved against the master index (renames report old_symbol_id + renamed_to so you query callers of the OLD name), added symbols are listed as 'not in index'. Use this instead of calling search_symbols + get_blast_radius separately. Provide the full git diff text."""
+def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True, overlay: bool = True) -> dict[str, object]:
+    """Analyze a git diff and return changed symbols with blast radius in one call. This is a chained tool that: (1) parses the diff for function/struct/trait names, (2) resolves them against the graph, (3) gets blast radius for each resolved symbol, (4) returns a combined impact report. PR mode (default) classifies every symbol as removed/added/renamed/modified: removed and renamed symbols are resolved against the master index (renames report old_symbol_id + renamed_to so you query callers of the OLD name), added symbols are listed as 'not in index'. Overlay (default on) rebuilds the post-PR version of each changed file in memory (server checkout + diff) and adds an `overlay` section: added/removed symbols, signature changes, NEW call edges the PR introduces (including new callers of existing symbols), removed edges, and per-symbol blast radius = indexed callers + PR-new callers - PR-removed callers; files whose base does not match fall back to hunk-only parsing and are listed in overlay.fallback_files. Use this instead of calling search_symbols + get_blast_radius separately. Provide the full git diff text."""
     from app.rag.diff_parser import resolve_diff_symbols
 
     resolved = resolve_diff_symbols(diff_text, graph_index)
@@ -177,7 +177,18 @@ def analyze_pr_diff(diff_text: str, max_symbols: int = 10, pr_mode: bool = True)
             ],
         }
 
+    overlay_section: dict[str, object] | None = None
+    if overlay:
+        try:
+            from app.rag.overlay import build_pr_overlay
+
+            overlay_section = build_pr_overlay(diff_text, graph_index, max_symbols=max_symbols)
+        except Exception as exc:  # the overlay is additive — never fail the tool over it
+            logger.warning("PR overlay failed", exc_info=True)
+            overlay_section = {"enabled": True, "status": "error", "note": f"overlay failed: {exc.__class__.__name__}"}
+
     return _attach_stale_warning({
+        "overlay": overlay_section if overlay else {"enabled": False},
         "changed_files": resolved["changed_files"],
         "resolved_symbols": blast_radius_results,
         "renamed_symbols": renamed_blast,
