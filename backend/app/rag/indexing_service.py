@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import logging
 import os
 import re
@@ -578,6 +579,17 @@ def _extract_type_references_with_modes(chunk: CodeChunk, name_index: dict[str, 
     return results
 
 
+def _call_modes_by_source(edges) -> dict[str, dict[str, list[str]]]:
+    """{source: {target: usage_modes}} for CALLS edges that carry modes
+    (http_route links, ...). Neo4j persists them on the CALLS relationship;
+    dropping them lost every route label from the graph."""
+    out: dict[str, dict[str, list[str]]] = {}
+    for edge in edges:
+        if edge.relation != "uses" and edge.usage_modes:
+            out.setdefault(edge.source_symbol_id, {})[edge.target_symbol_id] = list(edge.usage_modes)
+    return out
+
+
 def _prepare_graph_edges(
     snapshot: IndexSnapshot,
 ) -> tuple[dict[str, list[str]], dict[str, list[tuple[str, list[str]]]], set[str]]:
@@ -658,12 +670,48 @@ def _prepare_graph_edges(
     return calls_by_source, uses_with_modes_by_source, covered_files
 
 
-def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool = False) -> dict[str, int]:
+def _record_build_collection(build_id: str | None, collection: str | None) -> None:
+    if not build_id or not collection:
+        return
+    try:
+        from app.rag.reinforcement import build_registry
+
+        build_registry.set_weaviate_collection(build_id, collection)
+    except Exception:
+        logger.warning("Failed to record collection %s on build %s", collection, build_id, exc_info=True)
+
+
+class _BuildCollectionRecorder:
+    """Puts a full build's CANDIDATE collection on its registry row. The
+    background embed thread learns the shadow name, the build thread the
+    build_id — whichever arrives second writes the row."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._build_id: str | None = None
+        self._collection: str | None = None
+
+    def set_build_id(self, build_id: str | None) -> None:
+        with self._lock:
+            self._build_id = build_id
+            _record_build_collection(build_id, self._collection)
+
+    def set_collection(self, collection: str | None) -> None:
+        with self._lock:
+            self._collection = collection
+            _record_build_collection(self._build_id, collection)
+
+
+def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool = False,
+                                         snapshot_id: str | None = None,
+                                         snapshot_staged: bool = False) -> dict[str, int]:
     """Build a new graph gen beside the serving one and swap atomically.
 
-    Caller holds _REBUILD_MUTEX. Returns graph stats plus
-    "semantic_rebuild_started" (0 when a semantic rebuild was already running
-    and this one was skipped)."""
+    Caller holds _REBUILD_MUTEX. `snapshot_id` names the persisted snapshot
+    `snapshot` is (a full build's staged candidate, or the one a replay
+    loaded): it is activated in the promotion transaction, never before.
+    Returns graph stats plus "semantic_rebuild_started" (0 when a semantic
+    rebuild was already running and this one was skipped)."""
     import time as _time
     _build_start = _time.time()
 
@@ -676,11 +724,12 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     # or not at all. Otherwise: historical behavior (semantic commits on its
     # own whenever its background embed finishes).
     deferred: _DeferredSemanticBuild | None = None
+    recorder = _BuildCollectionRecorder()
     if _eval_gate_applies():
         deferred = _start_deferred_semantic_rebuild(snapshot, force=force)
         semantic_started = deferred is not None
     else:
-        semantic_started = _start_semantic_rebuild_background(snapshot, force=force)
+        semantic_started = _start_semantic_rebuild_background(snapshot, force=force, recorder=recorder)
 
     from app.rag.retrieval.graph import _build_graph_index, _get_gen_state, graph_index
 
@@ -711,6 +760,8 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
             weaviate_col = None
 
         try:
+            # weaviate_col is what serves NOW; the candidate (shadow) name
+            # replaces it on the row once known (recorder / gate below)
             build_id = build_registry.register_build(
                 build_type="both",
                 parent_build_id=parent_build_id,
@@ -719,11 +770,13 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
             )
         except Exception:
             build_id = None
+        recorder.set_build_id(build_id)
 
         new_graph = _build_graph_index(gen=new_gen)
         new_graph.reset()
 
         calls_by_source, uses_with_modes_by_source, covered_files = _prepare_graph_edges(snapshot)
+        call_modes_by_source = _call_modes_by_source(snapshot.graph_edges)
 
         for chunk in snapshot.chunks:
             if _should_skip_for_graph(chunk):
@@ -737,6 +790,7 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
                 uses_with_modes=uses_with_modes_by_source.get(chunk.symbol_id, []),
                 metadata=_chunk_graph_metadata(chunk),
                 edge_source="scip" if chunk.file_path in covered_files else "regex",
+                call_modes=call_modes_by_source.get(chunk.symbol_id),
             )
 
         new_stats = new_graph.get_stats()
@@ -766,6 +820,7 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     if deferred is not None:
         outcome = deferred.wait_ready()
         if outcome == "ready":
+            _record_build_collection(build_id, deferred.shadow_collection)
             decision = _run_eval_gate(new_graph, deferred.shadow_collection)
             gate_meta = decision.to_metadata()
             if decision.refused:
@@ -828,13 +883,17 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
             logger.error("Semantic shadow commit did not complete (%s) — graph gen %d is live, "
                          "semantic stays on the previous collection", outcome, new_gen)
             gate_meta = {**gate_meta, "semantic_commit": outcome}
+            _record_build_collection(build_id, getattr(semantic_index, "get_active_collection_name", lambda: None)())
 
     # registry row -> active and the active-build pointer, one transaction
     from app.indexer.pointer import complete_build_and_publish
 
     complete_build_and_publish(
         build_id,
-        metadata={"eval_gate": gate_meta},
+        # snapshot_staged: this build promoted a NEW snapshot (full build) —
+        # rollback must restore the one it replaced
+        metadata={"eval_gate": gate_meta, "snapshot_staged": bool(snapshot_id and snapshot_staged)},
+        snapshot_id=snapshot_id,
         chunk_count=len(snapshot.chunks),
         graph_nodes=new_stats["graph_nodes"],
         graph_edges=new_stats["graph_edges"],
@@ -919,6 +978,7 @@ def _run_eval_gate(new_graph, shadow_collection: str | None):
 def _refuse_promotion(new_graph, build_id: str | None, decision) -> None:
     """Gate said no: record the verdict, discard the candidate gen, mark the
     build failed and alert. The shadow was already aborted by the caller."""
+    from app.core import audit; audit.record("index.eval_gate_refused", build_id or "", decision.to_metadata())  # noqa: E702
     if build_id:
         try:
             from app.rag.reinforcement import build_registry
@@ -1041,7 +1101,8 @@ def _wait_for_weaviate_ready() -> None:
     logger.warning("Weaviate did not become ready after 5 minutes, proceeding anyway")
 
 
-def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> None:
+def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False,
+                            recorder: "_BuildCollectionRecorder | None" = None) -> None:
     global _semantic_rebuild_in_progress
     import time as _time
     _start = _time.time()
@@ -1063,6 +1124,8 @@ def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> 
         if hasattr(semantic_index, 'begin_rebuild'):
             semantic_index.begin_rebuild()
             logger.info("Shadow collection created — old data still serving queries")
+            if recorder is not None and hasattr(semantic_index, "get_shadow_collection_name"):
+                recorder.set_collection(semantic_index.get_shadow_collection_name())
             try:
                 semantic_index.upsert_chunks(snapshot.chunks)
                 semantic_index.commit_rebuild()
@@ -1071,6 +1134,9 @@ def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> 
                 # upsert/delete (writes target the shadow, reads the active).
                 if hasattr(semantic_index, 'abort_rebuild'):
                     semantic_index.abort_rebuild()
+                if recorder is not None and hasattr(semantic_index, "get_active_collection_name"):
+                    # the candidate is gone — the row names what still serves
+                    recorder.set_collection(semantic_index.get_active_collection_name())
                 raise
             logger.info("Semantic rebuild committed — new collection is now active")
             from app.indexer.pointer import publish_active_pointer
@@ -1105,7 +1171,8 @@ def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> 
             logger.debug("non-fatal error swallowed", exc_info=True)
 
 
-def _start_semantic_rebuild_background(snapshot: IndexSnapshot, *, force: bool = False) -> bool:
+def _start_semantic_rebuild_background(snapshot: IndexSnapshot, *, force: bool = False,
+                                       recorder: _BuildCollectionRecorder | None = None) -> bool:
     """Start a background semantic rebuild. Returns False (and starts
     nothing) when one is already running — callers must not report this
     snapshot's documents as embedded."""
@@ -1119,7 +1186,10 @@ def _start_semantic_rebuild_background(snapshot: IndexSnapshot, *, force: bool =
             return False
         _semantic_rebuild_in_progress = True
     logger.info("Starting semantic rebuild in background (%d chunks, force=%s)", len(snapshot.chunks), force)
-    thread = threading.Thread(target=_rebuild_semantic_index, args=(snapshot,), kwargs={"force": force}, daemon=True)
+    kwargs: dict = {"force": force}
+    if recorder is not None:
+        kwargs["recorder"] = recorder
+    thread = threading.Thread(target=_rebuild_semantic_index, args=(snapshot,), kwargs=kwargs, daemon=True)
     thread.start()
     return True
 
@@ -1374,16 +1444,24 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
         last_indexed_commit=head_commit,
         symbol_set_hash=compute_symbol_set_hash(all_chunks),
     )
-    index_metadata_store.replace_snapshot(snapshot)
-
-    # Metal-detector pass: TODOs, swallowed errors, stubs, commented-out code.
+    # A CANDIDATE: replay and every reader keep using the active snapshot
+    # (the tree the serving build came from) until this build is promoted —
+    # the promotion transaction activates it; any failure discards it.
+    candidate_id = index_metadata_store.stage_snapshot(snapshot)
     try:
-        from app.rag.ingestion import observation_store
-        observation_store.sync_observations(target_path, snapshot.chunks)
-    except Exception:
-        logger.warning("Observation sync failed (full index)", exc_info=True)
+        # Metal-detector pass: TODOs, swallowed errors, stubs, commented-out code.
+        try:
+            from app.rag.ingestion import observation_store
+            observation_store.sync_observations(target_path, snapshot.chunks)
+        except Exception:
+            logger.warning("Observation sync failed (full index)", exc_info=True)
 
-    graph_stats = _rebuild_graph_and_semantic_parallel(snapshot, force=True)
+        graph_stats = _rebuild_graph_and_semantic_parallel(
+            snapshot, force=True, snapshot_id=candidate_id, snapshot_staged=True,
+        )
+    except BaseException:
+        _discard_candidate_snapshot(candidate_id)
+        raise
 
     return IndexingResult(
         symbols_indexed=len(snapshot.chunks),
@@ -1393,6 +1471,23 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
         files_indexed=snapshot.files_indexed,
         repository_path=snapshot.repository_path,
     )
+
+
+def _discard_candidate_snapshot(snapshot_id: str | None) -> None:
+    if not snapshot_id:
+        return
+    try:
+        index_metadata_store.discard_snapshot(snapshot_id)
+        logger.warning("Discarded candidate snapshot %s (build not promoted)", snapshot_id)
+    except Exception:
+        logger.error("Failed to discard candidate snapshot %s", snapshot_id, exc_info=True)
+
+
+def _pointer_snapshot_id() -> str | None:
+    from app.indexer.pointer import read_pointer_safe
+
+    pointer = read_pointer_safe()
+    return pointer.snapshot_id if pointer is not None else None
 
 
 def replay_indexes_from_storage() -> IndexingResult | None:
@@ -1406,7 +1501,11 @@ def replay_indexes_from_storage() -> IndexingResult | None:
 
 
 def _replay_indexes_from_storage_locked() -> IndexingResult | None:
-    snapshot = index_metadata_store.load_snapshot()
+    # the snapshot the active-build pointer names (what the serving build was
+    # made from); load_snapshot falls back to the active / latest promoted
+    # one and never returns an unpromoted candidate
+    pointer_snapshot_id = _pointer_snapshot_id()
+    snapshot = index_metadata_store.load_snapshot(pointer_snapshot_id)
     if snapshot is None:
         semantic_index.reset_documents()
         graph_index.reset()
@@ -1415,7 +1514,15 @@ def _replay_indexes_from_storage_locked() -> IndexingResult | None:
         publish_active_pointer()  # reset_documents swapped to a fresh collection
         return None
     _warn_if_legacy_edge_snapshot(snapshot)
-    graph_stats = _rebuild_graph_and_semantic_parallel(snapshot)
+    # promote exactly the snapshot that was replayed: the pointer's when it
+    # resolved, else whatever load_snapshot fell back to (already active)
+    try:
+        replay_snapshot_id = pointer_snapshot_id if (
+            pointer_snapshot_id and index_metadata_store.has_snapshot(pointer_snapshot_id)
+        ) else None
+    except Exception:
+        replay_snapshot_id = None
+    graph_stats = _rebuild_graph_and_semantic_parallel(snapshot, snapshot_id=replay_snapshot_id)
     return IndexingResult(
         symbols_indexed=len(snapshot.chunks),
         **_semantic_result_fields(bool(graph_stats.get("semantic_rebuild_started", 1)), len(snapshot.chunks)),
@@ -1447,7 +1554,8 @@ def reindex_semantic_only() -> IndexingResult | None:
     snapshot = index_metadata_store.load_snapshot()
     if snapshot is None:
         return None
-    started = _start_semantic_rebuild_background(snapshot, force=True)
+    recorder = _BuildCollectionRecorder()
+    started = _start_semantic_rebuild_background(snapshot, force=True, recorder=recorder)
     graph_stats = graph_index.get_stats()
     if not started:
         return IndexingResult(
@@ -1469,6 +1577,7 @@ def reindex_semantic_only() -> IndexingResult | None:
             weaviate_collection=getattr(semantic_index, "get_active_collection_name", lambda: None)(),
             neo4j_gen=None,
         )
+        recorder.set_build_id(build_id)  # candidate (shadow) collection once known
         if build_id:
             build_registry.complete_build(
                 build_id,
@@ -1599,6 +1708,10 @@ def _rollback_last_build_locked(reason: str) -> dict[str, object]:
             if hasattr(current_backend, 'close'):
                 current_backend.close()
 
+    # the snapshot the parent build was made from (retained as 'previous'),
+    # so replay / tools / the pointer agree with the restored graph
+    restored_snapshot = _restore_parent_snapshot(active, parent) if build_type == "both" else None
+
     # the pointer follows the restored build (followers rebind to it)
     from app.indexer.pointer import publish_active_pointer
 
@@ -1612,8 +1725,39 @@ def _rollback_last_build_locked(reason: str) -> dict[str, object]:
         "rolled_back_build": build_id,
         "restored_build": parent.get("build_id"),
         "restored_weaviate_collection": restored_col,
+        "restored_snapshot_id": restored_snapshot,
         "reason": reason,
     }
+
+
+def _build_meta(build: dict | None) -> dict:
+    meta = (build or {}).get("metadata") or {}
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _restore_parent_snapshot(active: dict, parent: dict) -> str | None:
+    """Re-activate the parent build's snapshot. The parent's recorded
+    snapshot_id wins; a parent predating snapshot recording falls back to
+    the retained 'previous' snapshot — but only when the rolled-back build
+    staged a new one (a replay reused the same snapshot: nothing to undo)."""
+    target = _build_meta(parent).get("snapshot_id")
+    if not target and not _build_meta(active).get("snapshot_staged"):
+        return None
+    try:
+        restored = index_metadata_store.restore_previous_snapshot(target)
+    except Exception:
+        logger.error("Rollback: failed to restore the previous snapshot", exc_info=True)
+        return None
+    if restored:
+        logger.warning("Rollback: snapshot %s re-activated", restored)
+    elif target is None:
+        logger.warning("Rollback: no previous snapshot retained — the active snapshot is unchanged")
+    return restored
 
 
 def incremental_update_symbols(
@@ -1784,6 +1928,7 @@ def _incremental_update_symbols_locked(
         else:
             calls_by_source.setdefault(edge.source_symbol_id, []).append(edge.target_symbol_id)
 
+    call_modes_by_source = _call_modes_by_source(new_edges)
     for chunk in new_chunks:
         if _should_skip_for_graph(chunk):
             continue
@@ -1792,6 +1937,7 @@ def _incremental_update_symbols_locked(
             calls=calls_by_source.get(chunk.symbol_id, []),
             uses_with_modes=uses_with_modes_by_source.get(chunk.symbol_id, []),
             metadata=_chunk_graph_metadata(chunk),
+            call_modes=call_modes_by_source.get(chunk.symbol_id),
         )
 
     graph_stats = graph_index.get_stats()

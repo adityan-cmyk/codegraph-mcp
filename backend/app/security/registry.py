@@ -8,7 +8,9 @@ Deliberately NOT encrypted (used in WHERE / ORDER BY / GROUP BY / JOIN, or
 not sensitive): ids, symbol ids, file paths, timestamps, statuses, kinds,
 scores, ratings, gens, build ids, expansion terms (symbol short names),
 caller identity labels (per-user key id / client IP), admin_settings
-(numbers), index_jobs, build_registry. Weaviate
+(numbers), index_jobs, build_registry, client_tokens.scopes/expires_at,
+audit_log actor/action/target (identity labels, action names, ids — the
+hash chain covers them; details is encrypted). Weaviate
 text and Neo4j symbols live outside Postgres and need disk encryption
 (docs/encryption.md).
 """
@@ -70,6 +72,9 @@ ENCRYPTED_COLUMNS: tuple[EncryptedColumn, ...] = (
     # per-user keys: attribution
     EncryptedColumn("client_tokens", "user_name", "id", "text"),
     EncryptedColumn("client_tokens", "user_email", "id", "text", blind_index_column="user_email_bidx"),
+    # tamper-evident audit log (app/core/audit.py): the hash chain is over the
+    # PLAINTEXT details, so rotation re-encrypting this column keeps it intact
+    EncryptedColumn("audit_log", "details", "id", "json"),
 )
 
 # One context for every query blind index: the same normalized query maps

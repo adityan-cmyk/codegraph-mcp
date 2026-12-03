@@ -10,7 +10,7 @@ Runbooks, internals, and day-to-day operation of the codegraph-mcp stack.
 - [Data safety & recovery](#data-safety--recovery)
 - [Infrastructure](#infrastructure) — logging, health, timeouts, ADRs
 - [Environment variables](#environment-variables)
-- [Day-to-day operations](#operations) — deploy, smoke, backups, testing
+- [Day-to-day operations](#operations) — deploy, smoke, backups, alerting, testing
 
 ---
 
@@ -481,6 +481,15 @@ Migration notes:
 - `GET /` — Tool directory
 - `GET /health` — Health check
 
+### Admin (`ADMIN_PANEL_TOKEN` only)
+- `POST /api/admin/users?user_name&user_email&scopes&ttl_days` — create a per-user key (plaintext returned once)
+- `GET /api/admin/users` — list keys with scopes, `expires_at`, `expired`, `last_used_at`, `rotated_at`
+- `PUT /api/admin/users/{id}/expiry?days=N` — expire N days from now (`0` = never)
+- `POST /api/admin/users/{id}/rotate[?ttl_days=N]` — new secret, old one stops immediately (plaintext returned once)
+- `POST /api/admin/users/{id}/revoke`
+- `GET /api/admin/audit?limit&before` — audit events, newest first, details decrypted
+- `GET /api/admin/audit/verify` — walk the hash chain, report the first broken link
+
 ---
 
 
@@ -491,6 +500,7 @@ The system separates **source of truth** (postgres) from **derived indexes** (we
 - **Postgres snapshots are atomic** — `replace_snapshot` runs in a single transaction. If the process crashes mid-write, the transaction rolls back and the previous snapshot remains intact.
 - **Weaviate data is ephemeral** — rebuildable from the postgres snapshot. Zero-downtime rebuild uses shadow collections.
 - **Neo4j graph** rebuilds from postgres snapshot. Zero-downtime rebuild uses generation tagging.
+- **Only Postgres is backed up** (encrypted, restore-tested nightly, optionally off-host) — Neo4j and Weaviate are recovered by re-indexing (RTO ≈ 2h). See [Backups](#backups).
 - **Build registry** tracks all builds with parent chains for rollback.
 - **Never wipe postgres** unless you want to re-parse the entire repository.
 - **Encrypted at rest** — code chunks, feedback text, email log and user attribution are encrypted per value; losing `ENCRYPTION_KEYS` makes them unrecoverable. See [encryption.md](encryption.md).
@@ -567,6 +577,9 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `SCIP_INDEX_PATH` | `/scip-data/index.scip` | Path to the generated SCIP index (see `scripts/generate-scip.sh`) |
 | `SYSTEMONE_URL` | — | Ollama systemone endpoint for the decision model (unset = heuristic gate fallback) |
 | `ADMIN_PANEL_TOKEN` | — | Scoped token for the Grafana user-key form + `/api/admin/*` |
+| `MCP_AUTH_TOKENS` / `API_AUTH_TOKENS` | — | Comma lists accepted alongside the singular vars (any listed token works) — zero-downtime rotation, see [Access keys](#access-keys-token-rotation--audit-log) |
+| `KEY_DEFAULT_TTL_DAYS` | `90` | Lifetime of a new per-user key when the admin gives no `ttl_days` (`0` = never expires) |
+| `AUDIT_LOG_BACKEND` | — | `postgres` / `memory`; empty = `postgres` when `INDEX_METADATA_BACKEND=postgres` |
 | `ENVIRONMENT` | `production` (compose) | Anything but `local` fails closed: the backend refuses to start with auth tokens unset. Set `ENVIRONMENT=local` only on a dev box |
 | `OFFSITE_BACKUP_ENABLED` | `false` | Rsync the nightly dump off-host after the restore test passes |
 | `OFFSITE_BACKUP_TARGET` | — | rsync-compatible destination (`host:/path`) when off-site backups are enabled |
@@ -588,6 +601,11 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `BACKUP_AGE_RECIPIENTS` | — | Comma list of `age` recipients for `backup-postgres.sh`; unset = refuse unless `BACKUP_ALLOW_PLAINTEXT=1` |
 | `BACKUP_AGE_IDENTITY_FILE` | — | Host path of the age identity used by the nightly restore test |
 | `BACKUP_ALLOW_PLAINTEXT` | `0` | `1` = allow unencrypted dumps when no recipients are set |
+| `BACKUP_OFFSITE_REMOTE` | — | rclone remote + path (e.g. `b2:bucket/codegraph`); set = `backup-offsite.sh` replicates the encrypted dump after each restore-tested backup |
+| `BACKUP_OFFSITE_KEEP_DAYS` | `30` | Remote retention for `backup-offsite.sh` |
+| `BACKUP_OFFSITE_RCLONE_CONFIG` | — | Optional path to `rclone.conf` |
+| `BACKUP_OFFSITE_VERIFY` | `hash` | `download` = byte-compare after upload instead of hash/size |
+| `BACKUP_STATUS_DIR` | `backups/status` (scripts), `/backups/status` (backend) | Backup status files behind `backup_last_success_timestamp_seconds` |
 | `CADDY_TLS` / `CADDY_HOSTNAME` | `internal` / `localhost` | `tls` profile: Caddy certificate source and served name |
 | `BACKEND_BIND` / `GRAFANA_BIND` | `0.0.0.0` | Host interface for the plain 8000/8002 and 3000 ports (`127.0.0.1` behind Caddy) |
 | `RUST_IMAGE` (scripts) | `rust:1.100.1-bookworm` | Toolchain image for `generate-scip.sh` / `semver-checks.sh` |
@@ -623,14 +641,76 @@ The unit suite includes tests that pin cross-component contracts so they cannot 
 
 `scripts/backup-postgres.sh` (cron 01:00): nightly gzipped pg_dump, **encrypted with `age`** to `BACKUP_AGE_RECIPIENTS` (`oncall-<stamp>.sql.gz.age`; refuses plaintext unless `BACKUP_ALLOW_PLAINTEXT=1` — key generation and restore in [encryption.md](encryption.md#backups)), to `backups/postgres/` with 7-day retention. Every dump is restore-tested immediately — restored into a scratch database with `ON_ERROR_STOP=1` (any SQL error fails the test), key tables counted; the scratch database is dropped on every exit path. Every failure emails an alert: dump error (the partial file is deleted), restore error, missing table, empty `index_snapshots`. The >25h staleness check runs at the **start** of each run, so it fires even when the dump itself keeps failing. Postgres is the source of truth; an untested backup is a hope, not a backup.
 
-**Off-site copy (optional, off by default)**: backups on the same machine as Postgres die with the machine. Set in `.env`:
+**Off-host replication (rclone, recommended)**: backups on the same machine as Postgres die with the machine. `scripts/backup-offsite.sh` copies the **encrypted** dumps to any rclone remote (S3-compatible, B2, GCS, …). Configure the remote once on the host with `rclone config`, then in `.env`:
 
 ```
-OFFSITE_BACKUP_ENABLED=true
-OFFSITE_BACKUP_TARGET=host:/remote/path   # any rsync target; SSH key must work
+BACKUP_OFFSITE_REMOTE=b2:my-bucket/codegraph   # dumps land in <remote>/postgres/
+BACKUP_OFFSITE_KEEP_DAYS=30                    # remote retention (default 30)
+# BACKUP_OFFSITE_RCLONE_CONFIG=/home/adi/.config/rclone/rclone.conf  # optional
+# BACKUP_OFFSITE_VERIFY=download               # default "hash" (hash if shared, else size)
 ```
 
-When enabled, the nightly dump is rsynced to the target after the restore test passes (3 retries, email alert on failure, remote retention mirrors the 7-day local one).
+With `BACKUP_OFFSITE_REMOTE` set, `backup-postgres.sh` runs it on tonight's dump right after the restore test passes (a failure there alerts on its own and never fails the local backup); run it by hand with no arguments to upload the newest dump. Per file it:
+
+1. **refuses** anything not a regular, non-empty `*.age` file starting with an age header — plaintext (incl. a renamed plaintext dump or a `BACKUP_ALLOW_PLAINTEXT=1` dump) never leaves the host;
+2. uploads with `rclone copyto` (rclone retries built in);
+3. **verifies** with `rclone check --one-way` (hash when local and remote share one — B2 sha1, S3/GCS md5 — otherwise size; `BACKUP_OFFSITE_VERIFY=download` compares bytes) plus an explicit remote-size == local-size check;
+4. after every upload verified, prunes `oncall-*.sql.gz.age` older than `BACKUP_OFFSITE_KEEP_DAYS` on the remote (`rclone delete --min-age`; a prune failure alerts but the upload still counts). With bucket versioning / object lock, deleted objects stay as old versions — set a matching lifecycle rule on the bucket.
+
+Every failure (unset/invalid remote, rclone missing, refusal, upload, verification) emails via `send_alert`. Use credentials scoped to the one bucket/prefix (B2 application key, S3 IAM policy); write-only + lifecycle-based expiry is stronger still against a compromised host, at the cost of the script's own pruning (it then just logs a prune failure — set `BACKUP_OFFSITE_KEEP_DAYS` high). The age identity is **never** uploaded (see [encryption.md](encryption.md#backups)).
+
+**Backup freshness metric**: both scripts record each outcome in `backups/status/{local,offsite}.status` (`write_backup_status` in `scripts/common.sh`; a failed attempt keeps the previous success time). The backend reads them through the existing `./backups:/backups:ro` mount and exports `backup_last_success_timestamp_seconds{kind="local|offsite"}` and `backup_last_attempt_ok{kind}` on `/api/metrics`; Grafana alerts when either is older than 26h. `local` falls back to the newest dump's mtime until the first run writes its status file. The container user must be able to traverse `backups/` (the status files are written 0644 in a 0755 directory).
+
+The legacy rsync copy (`OFFSITE_BACKUP_ENABLED=true`, `OFFSITE_BACKUP_TARGET=host:/path`, 3 retries, 7-day remote retention) still works but does not refuse plaintext, verify, or export a metric — prefer `BACKUP_OFFSITE_REMOTE`.
+
+**Neo4j and Weaviate are not backed up** — they are derived indexes, fully rebuildable from Postgres (snapshot + chunks + embedding cache) and the repository, which is why only Postgres goes off-host. Recovery after losing either (or both) volumes: bring the empty service up, then rebuild — `curl -X POST http://localhost:8000/api/index/semantic/rebuild` when only Weaviate was lost (re-embeds the persisted snapshot; cached embeddings are not recomputed), or a full re-index (`POST /api/index/repository`, see [Manual re-index](#manual-re-index); with `INDEXER_MODE=external` enqueue it for the indexer) for Neo4j or both. **RTO ≈ 2h** for a full re-index (the 2026-09-29 incident took 2h; builds are bounded by the 90-minute build timeout), much less for a semantic-only rebuild with a warm embedding cache. Tools return errors / empty results until the build goes active. Postgres loss: restore the newest dump (local, else off-host: `rclone copy <remote>/postgres/oncall-<stamp>.sql.gz.age backups/postgres/`) per [encryption.md](encryption.md#backups) — **RPO 24h** (nightly dump), RTO under 1h — then re-index as above.
+
+### Alerting (Grafana)
+
+Rules live in `monitoring/grafana/provisioning/alerting/rules.yml` (folder `codegraph`); the "SLOs & ops alerts" row at the bottom of the overview dashboard shows the same signals with matching thresholds.
+
+| Alert | Condition | Severity |
+|---|---|---|
+| MCP backend down | `up{job="backend"}` < 1 for 5m | critical |
+| MCP tool error rate high | > 5% for 5m (outside rebuilds) | warning |
+| MCP tool error rate > 10% | > 10% over 10m, for 10m (outside rebuilds) | critical |
+| MCP tool p95 latency > 5s | `mcp_tool_latency_ms` p95 over 10m > 5000 for 10m (outside rebuilds) | warning |
+| Index behind HEAD | `index_commits_behind` > 50 for 30m | warning |
+| No successful index build in 36h | `time() - index_last_build_success_timestamp_seconds` > 36h | warning |
+| Index build failed | `index_build_failures_1h` > 0 | warning |
+| Eval gate refused a build | `index_eval_gate_refusals_24h` > 0 | warning |
+| Encryption key rotation incomplete for 7d | values under a non-active key id (or plaintext) every hour for 7d | warning |
+| Active encryption key older than max age | key age > `ENCRYPTION_KEY_MAX_AGE_DAYS` (only when set and the key has a `created` date) | warning |
+| Local / off-host backup older than 26h | `time() - backup_last_success_timestamp_seconds{kind}` > 26h | critical |
+| Datastore probe failing | blackbox `probe_success` for postgres, redis, neo4j, weaviate < 1 for 3m (per instance) | critical |
+
+The index, backup and encryption gauges are computed at scrape time by `app/core/ops_gauges.py` (throttled to once per 30s) from shared state — `build_registry` / `index_snapshots` in Postgres, `git rev-list` against the mounted repo, the backup status files, the keyring — so they are correct whichever process did the work (API, external indexer, cron, rotate CLI). `encrypted_values_by_key` is additionally refreshed by the API process in the background every 6h (key-id prefix scan, no decryption). Missing data never fires (`noDataState: OK`): an alert on a signal that was never produced (e.g. off-host backups not configured, encryption passthrough) stays quiet. Per-user key expiry is not alerted: no expiry gauge exists yet.
+
+**Notifications**: without a contact point, alerts are visible in Grafana (Alerting → Alert rules) only. Grafana interpolates `${VAR}` in provisioning files, so email reuses the backend's SMTP account: add `GF_SMTP_ENABLED`, `GF_SMTP_HOST` (`host:port`), `GF_SMTP_USER`, `GF_SMTP_PASSWORD`, `GF_SMTP_FROM_ADDRESS` and `GRAFANA_ALERT_EMAILS` to the grafana service environment, set `GRAFANA_ALERT_EMAILS` in `.env`, and copy `monitoring/grafana/provisioning/alerting/contactpoints.yml.example` to `contactpoints.yml` (the exact compose lines are in that file). It ships as an example because an unset address list fails provisioning.
+
+### Access keys, token rotation & audit log
+
+**Per-user key scopes** (`app/core/scopes.py`): `read` = every read-only MCP tool (`readOnlyHint`) + `GET` REST (and `POST /api/index/query`); `feedback` = the `submit_*` tools + `POST /api/feedback/*`; `index` = `POST /api/index/*` mutations and `POST /api/feedback/build/rollback`. Unknown mutating routes need `index` (fail closed). Default `read,feedback`. There is no admin scope — `/api/admin/*` only accepts `ADMIN_PANEL_TOKEN`. A call outside the key's scopes gets `403` (REST) or JSON-RPC error `-32004` (MCP). Shared tokens keep full access.
+
+**Expiry**: new keys expire after `ttl_days` (default `KEY_DEFAULT_TTL_DAYS=90`, `0` = never); expired keys get `401`. Extend with `PUT /api/admin/users/{id}/expiry?days=N`. The daily prune tick (reinforcement agent — API process, or the indexer with `INDEXER_MODE=external`) emails the admins a list of active keys expiring within 7 days. Keys created before this change have scopes `read,feedback` and no expiry — set one with the expiry endpoint.
+
+**Rotating a per-user key**: `POST /api/admin/users/{id}/rotate` (or the Grafana panel's *Rotate key id*). Scopes and expiry are kept; the old secret stops working at once, so hand the new one over immediately.
+
+**Rotating the shared tokens without downtime** (`MCP_AUTH_TOKEN`, `API_AUTH_TOKEN`):
+1. Add the new token: `MCP_AUTH_TOKENS=<new>` (keep `MCP_AUTH_TOKEN=<old>`), likewise `API_AUTH_TOKENS`; restart the backend. Both tokens now work.
+2. Update every client (agents' MCP config, cron scripts reading `.env`, Grafana, CI secrets) to the new token.
+3. Remove the old token: `MCP_AUTH_TOKEN=<new>`, empty `MCP_AUTH_TOKENS`; restart. Check logs for `Auth failed` / `Unauthorized` from stragglers.
+
+**Audit log** (`audit_log` table, `app/core/audit.py`): append-only, hash-chained — `hash = sha256(prev_hash || canonical JSON of id, at, actor, action, target, plaintext details)`, first `prev_hash` is 64 zeros. `details` is encrypted (AAD `audit_log.details`, in the rotation registry); the hash covers the plaintext, so key rotation keeps the chain valid. Appends take `pg_advisory_xact_lock` so API and indexer write one linear chain. Recorded: admin auth failures (at most one entry per IP per 5 min, with the count folded in), key create/revoke/rotate/expiry change, rate-limit changes, cache flush, index job enqueue + outcome (`index_job.<kind>` — rebuild, replay, rollback, rotate_keys, …), embedded-mode rebuild/replay/ingest/rollback requests, direct `rotate` CLI runs, and eval-gate refusals. Plaintext secrets are never recorded. Metric: `audit_events_total{action}` (+ `audit_write_failures_total`; an audit write failure is logged and never blocks the action). Check integrity with `GET /api/admin/audit/verify`.
+
+The app has no UPDATE/DELETE path on `audit_log`. Optionally enforce that at the DB level (run as the table owner/superuser, app role = `oncall`):
+
+```sql
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM oncall;
+GRANT UPDATE (details) ON audit_log TO oncall;  -- key rotation re-encrypts details only
+```
+
+There is no retention prune: verification always starts from the genesis hash, so deleting any rows (even the oldest) is reported as a broken link — by design.
 
 ### Python dependency lock
 
@@ -681,7 +761,7 @@ re-lock.
 3. At session start the backends must look fresh (a near-empty Neo4j, a short `build_registry`); a real deployment never does.
 4. The job runs pytest in the backend image on an `--internal` docker network that holds only the job's service containers (no published ports, no egress), with per-run throwaway credentials.
 
-Only after all of that does the suite lift the real-backend `reset()` guard (`app/core/test_guard.py`) for its own session — a full build resets its new gen, so the code under test cannot run with it. Embeddings use the model baked into the image when present, otherwise a deterministic fake (`CODEGRAPH_INTEGRATION_FAKE_EMBEDDER=1` forces the fake). The unit runner (`./scripts/run-tests.sh tests/unit`) never collects this directory. There is no supported way to run it locally.
+The real-backend `reset()` guard (`app/core/test_guard.py`) refuses under pytest unless **both** `CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS=1` and `CODEGRAPH_INTEGRATION_EPHEMERAL=1` are set (either alone still refuses) — a full build resets its new gen, so the code under test needs it; the suite no longer monkeypatches the guard away. Embeddings use the model baked into the image when present, otherwise a deterministic fake (`CODEGRAPH_INTEGRATION_FAKE_EMBEDDER=1` forces the fake). The unit runner (`./scripts/run-tests.sh tests/unit`) never collects this directory. There is no supported way to run it locally.
 
 ### Cron scripts and `.env`
 

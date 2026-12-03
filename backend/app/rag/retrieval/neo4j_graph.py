@@ -103,7 +103,7 @@ class Neo4jGraphIndex:
             )
             return {row["id"] for row in result}
 
-    def upsert_symbol(self, symbol_id: str, calls: list[str] | None = None, uses: list[str] | None = None, uses_with_modes: list[tuple[str, list[str]]] | None = None, metadata: dict | None = None, edge_source: str = "regex") -> None:
+    def upsert_symbol(self, symbol_id: str, calls: list[str] | None = None, uses: list[str] | None = None, uses_with_modes: list[tuple[str, list[str]]] | None = None, metadata: dict | None = None, edge_source: str = "regex", call_modes: dict[str, list[str]] | None = None) -> None:
         # One transaction per symbol with UNWIND-batched edges — the full
         # build used to issue 2 round trips per edge (~10^5 auto-commit
         # queries). Same semantics: MERGE the node, drop its outgoing
@@ -112,7 +112,11 @@ class Neo4jGraphIndex:
             use_rows = [{"target": target, "modes": list(modes)} for target, modes in uses_with_modes]
         else:
             use_rows = [{"target": target, "modes": None} for target in uses or []]
-        call_targets = list(calls or [])
+        # CALLS edges carry usage_modes like USES (http_route links:
+        # ["http_route", "route:GET /x"]); null for a plain call — the edge is
+        # fresh (deleted below), so the property stays unset.
+        call_rows = [{"target": target, "modes": list((call_modes or {}).get(target) or []) or None}
+                     for target in calls or []]
         gen = self._gen
 
         def _write(tx) -> None:
@@ -159,18 +163,18 @@ class Neo4jGraphIndex:
                 gen=gen,
             )
 
-            if call_targets:
+            if call_rows:
                 tx.run(
                     """
                     MATCH (s:Symbol {id: $symbol_id, gen: $gen})
-                    UNWIND $targets AS target_id
-                    MERGE (t:Symbol {id: target_id, gen: $gen})
+                    UNWIND $rows AS row
+                    MERGE (t:Symbol {id: row.target, gen: $gen})
                     MERGE (s)-[r:CALLS]->(t)
-                    SET r.source = $edge_source
+                    SET r.source = $edge_source, r.usage_modes = row.modes
                     """,
                     symbol_id=symbol_id,
                     gen=gen,
-                    targets=call_targets,
+                    rows=call_rows,
                     edge_source=edge_source,
                 )
 
@@ -206,25 +210,31 @@ class Neo4jGraphIndex:
         with self._get_driver().session() as session:
             upstream_result = session.run(
                 f"""
-                MATCH (s:Symbol {{id: $symbol_id, gen: $gen}})<-[:CALLS*1..{depth}]-(upstream:Symbol)
+                MATCH (s:Symbol {{id: $symbol_id, gen: $gen}})<-[r:CALLS*1..{depth}]-(upstream:Symbol)
                 WHERE upstream.gen = $gen
-                RETURN DISTINCT upstream.id AS id
+                RETURN upstream.id AS id, head(collect(r[0].usage_modes)) AS modes
                 """,
                 symbol_id=symbol_id,
                 gen=gen,
             )
-            upstream = [record["id"] for record in upstream_result]
+            # grouped by id (one row per caller); modes only for CALLS edges
+            # that carry them (http_route links) — plain calls have none
+            upstream_records = list(upstream_result)
+            upstream = [record["id"] for record in upstream_records]
+            upstream_modes = {record["id"]: list(record["modes"]) for record in upstream_records if record["modes"]}
 
             downstream_result = session.run(
                 f"""
-                MATCH (s:Symbol {{id: $symbol_id, gen: $gen}})-[:CALLS*1..{depth}]->(downstream:Symbol)
+                MATCH (s:Symbol {{id: $symbol_id, gen: $gen}})-[r:CALLS*1..{depth}]->(downstream:Symbol)
                 WHERE downstream.gen = $gen
-                RETURN DISTINCT downstream.id AS id
+                RETURN downstream.id AS id, head(collect(r[0].usage_modes)) AS modes
                 """,
                 symbol_id=symbol_id,
                 gen=gen,
             )
-            downstream = [record["id"] for record in downstream_result]
+            downstream_records = list(downstream_result)
+            downstream = [record["id"] for record in downstream_records]
+            downstream_modes = {record["id"]: list(record["modes"]) for record in downstream_records if record["modes"]}
 
             used_by_result = session.run(
                 f"""
@@ -264,6 +274,8 @@ class Neo4jGraphIndex:
             uses=uses,
             used_by_modes=used_by_modes,
             uses_modes=uses_modes,
+            upstream_modes=upstream_modes,
+            downstream_modes=downstream_modes,
         )
 
     def get_blast_radius(self, symbol_id: str) -> GraphNeighborhood:

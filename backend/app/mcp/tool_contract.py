@@ -146,6 +146,8 @@ OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
             "uses": {**_STR_LIST, "description": "Types this symbol uses; omitted when summary_only"},
             "used_by_modes": _OBJ,
             "uses_modes": _OBJ,
+            "upstream_modes": {**_OBJ, "description": "{caller: [usage_modes]} for CALLS edges that carry modes (e.g. http_route)"},
+            "downstream_modes": {**_OBJ, "description": "{callee: [usage_modes]} for CALLS edges that carry modes (e.g. http_route)"},
             "risk_score": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
             "risk_factors": _OBJ,
             "callers_direct_count": _INT,

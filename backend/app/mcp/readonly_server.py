@@ -1431,6 +1431,17 @@ async def _handle_mcp(request: Request) -> Response:
                 "isError": True,
             })
 
+        # Per-user key scopes: readOnlyHint tools need "read", the submit_*
+        # tools "feedback". Shared-token callers (no user) keep full access.
+        _scoped_user = getattr(request.state, "user", None)
+        if _scoped_user is not None:
+            from app.core.scopes import has_scope, tool_scope
+
+            _needed = tool_scope(tool_name)
+            if not has_scope(_scoped_user, _needed):
+                logger.warning("Per-user key %s lacks scope %r for tool %s", _scoped_user.get("id"), _needed, tool_name)
+                return _error(req_id, -32004, f"Forbidden: this key lacks the '{_needed}' scope required by {tool_name}")
+
         handler = _TOOLS[tool_name]["handler"]
         arguments, invalid = validate_arguments(_TOOLS[tool_name]["schema"], arguments, handler)
         if invalid:
@@ -1560,7 +1571,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
     """Bearer token auth + token-bucket rate limiting.
 
     Security measures:
-    - Constant-time bearer token comparison (MCP_AUTH_TOKEN)
+    - Constant-time bearer token comparison (MCP_AUTH_TOKEN / MCP_AUTH_TOKENS)
+    - Per-user keys: scope-checked per tool in tools/call (read / feedback)
     - Token-bucket tool-call limiting per client IP (capacity 60,
       refill 1/s — no fixed-window boundary bursts)
     - Per-IP rate limiting on failed attempts (max 5 per 60s, then 5min lockout)
@@ -1666,8 +1678,11 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
         if request.url.path == "/health":
             return await call_next(request)
 
-        token = settings.mcp_auth_token
-        if not token:
+        from app.core.scopes import match_shared, mcp_shared_tokens
+
+        # MCP_AUTH_TOKEN + MCP_AUTH_TOKENS (comma list): rotation without downtime
+        tokens = mcp_shared_tokens()
+        if not tokens:
             if settings.environment == "local":
                 return await call_next(request)
             logger.error("MCP_AUTH_TOKEN unset in environment=%s — refusing (fail-closed)", settings.environment)
@@ -1686,7 +1701,6 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
                 headers={"Retry-After": str(self._LOCKOUT_SEC)},
             )
 
-        import hmac
         auth = request.headers.get("authorization", "")
         provided = ""
         if auth.startswith("Bearer "):
@@ -1696,7 +1710,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
         # the identity (and thus the rate-limit bucket) is the person, not the
         # IP — and usage/feedback can be attributed to a real user.
         user = None
-        if provided and not hmac.compare_digest(provided, token):
+        shared_ok = match_shared(provided, tokens)
+        if provided and not shared_ok:
             from app.core.client_tokens import resolve_user_token
 
             # Postgres lookup — keep it off the event loop
@@ -1705,7 +1720,7 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
         # UAM resolution removed with the user-action model: the MCP bearer
         # token is the single shared credential again; the rate-limit bucket
         # is keyed per client IP (or per user, when a per-user key is used).
-        if hmac.compare_digest(provided, token) or user is not None:
+        if shared_ok or user is not None:
             identity = f"mcp-user-{user['id']}" if user else f"mcp-ip-{client_ip}"
             # Authenticated tool-call rate limiting — token bucket per client
             # IP. Protects the process (and in-flight builds) from agent load
@@ -1732,6 +1747,9 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
                         headers={"Retry-After": str(int(retry_after))},
                     )
             request.state.user = user
+            from app.core.audit import audit_actor
+
+            audit_actor.set(f"user_key:{user['id']}" if user else f"mcp-shared-token@{client_ip}")
             await asyncio.to_thread(self._notify_new_client_if_needed, client_ip, request)
             return await call_next(request)
 
@@ -1745,8 +1763,9 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
 
 
 def _warn_if_auth_disabled():
-    from app.core.config import settings
-    if not settings.mcp_auth_token:
+    from app.core.scopes import mcp_shared_tokens
+
+    if not mcp_shared_tokens():
         logger.warning(
             "=" * 70 + "\n"
             "WARNING: MCP_AUTH_TOKEN is not set — the MCP server accepts\n"

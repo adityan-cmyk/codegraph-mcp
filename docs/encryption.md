@@ -58,6 +58,7 @@ Single source: `backend/app/security/registry.py` (`ENCRYPTED_COLUMNS`,
 | `feedback_issues.summary` | text | — |
 | `email_log.recipient`, `.subject`, `.metadata` (body copy) | text / json | — |
 | `client_tokens.user_name`, `.user_email` | text | `user_email_bidx` (lowercased email) |
+| `audit_log.details` | json | — (hash chain is over the plaintext, so rotation keeps it valid) |
 | Redis `cg:*` query-cache entries | bytes (AAD `redis.query_cache`) | key = hash of args |
 | Redis `mcp:queries:text:*` / `mcp:queries:user:*` counters | field = blind token, label in `<key>:labels` encrypted (`redis.usage_label`) | — |
 
@@ -66,7 +67,8 @@ Single source: `backend/app/security/registry.py` (`ENCRYPTED_COLUMNS`,
 numbers, timestamps, statuses, kinds, scores, ratings, gens, build ids,
 expansion terms (symbol short names), caller identity labels (per-user key
 id / client IP), `client_id` labels, `rejection_reason`, `admin_settings`,
-`index_jobs`, `build_registry`, `index_meta_kv`.
+`index_jobs`, `build_registry`, `index_meta_kv`, `client_tokens.scopes` /
+`.expires_at`, `audit_log` actor / action / target.
 
 Known residual plaintext: query-level gap votes use the pseudo symbol id
 `_query_level:<normalized query[:80]>` in `search_feedback.symbol_id` and
@@ -194,8 +196,19 @@ BACKUP_AGE_IDENTITY_FILE=/home/adi/.config/codegraph/backup.age-identity
 Copy the identity file off-host (it is the only way to read backups) and do
 not put it in `backups/` or the off-site target. Recipient rotation: add the
 new recipient next to the old one, keep the old identity until the last dump
-encrypted to it has aged out of retention (7 days locally and off-site), then
-drop it. Manual restore:
+encrypted to it has aged out of retention (7 days locally, 7 days on a legacy
+rsync target, `BACKUP_OFFSITE_KEEP_DAYS` — default 30 — on the rclone
+remote), then drop it.
+
+Off-host copies (`scripts/backup-offsite.sh`, enabled by
+`BACKUP_OFFSITE_REMOTE`; details in
+[operations.md](operations.md#backups)) carry **only** the age ciphertext:
+the script refuses any file that is not `*.age` with an age header, so a
+plaintext dump never leaves the host, and the remote provider can read
+nothing without the age identity. Keep the identity out of the rclone remote
+too. Restoring from the remote:
+`rclone copy <remote>/postgres/oncall-<stamp>.sql.gz.age backups/postgres/`,
+then restore it manually:
 
 ```bash
 age -d -i "$BACKUP_AGE_IDENTITY_FILE" backups/postgres/oncall-<stamp>.sql.gz.age | gunzip | \

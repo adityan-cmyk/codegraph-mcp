@@ -10,11 +10,45 @@ class IndexMetadataRepository(ABC):
 
     @abstractmethod
     def replace_snapshot(self, snapshot: IndexSnapshot) -> None:
+        """Stage + activate in one go (tests, tools). Full builds use
+        stage_snapshot / activate_snapshot so a failed build never replaces
+        the snapshot the serving build was made from."""
         raise NotImplementedError
 
     @abstractmethod
-    def load_snapshot(self) -> IndexSnapshot | None:
+    def load_snapshot(self, snapshot_id: str | None = None) -> IndexSnapshot | None:
+        """The snapshot `snapshot_id` (e.g. the one the active-build pointer
+        names) when it exists and is not an unpromoted candidate; otherwise
+        the active one; otherwise the latest promoted one."""
         raise NotImplementedError
+
+    # ---- snapshot lifecycle: candidate -> active -> previous ----
+    def stage_snapshot(self, snapshot: IndexSnapshot) -> str | None:
+        """Persist `snapshot` as a CANDIDATE (not served, not replayed) and
+        return its id. Backends without a lifecycle replace in place."""
+        self.replace_snapshot(snapshot)
+        return self.get_active_snapshot_id()
+
+    def activate_snapshot(self, snapshot_id: str) -> bool:
+        """Promote a candidate: it becomes active, the replaced one is kept
+        as 'previous' (rollback target), older ones are deleted. Idempotent."""
+        return True
+
+    def discard_snapshot(self, snapshot_id: str) -> None:
+        """Delete an unpromoted candidate (failed / refused build). Never
+        touches the active or previous snapshot."""
+        return None
+
+    def has_snapshot(self, snapshot_id: str) -> bool:
+        """True when `snapshot_id` exists and is not an unpromoted candidate
+        (i.e. load_snapshot(snapshot_id) returns exactly it)."""
+        return bool(snapshot_id) and snapshot_id == self.get_active_snapshot_id()
+
+    def restore_previous_snapshot(self, snapshot_id: str | None = None) -> str | None:
+        """Rollback: re-activate `snapshot_id` (or the retained previous
+        snapshot); the current one is marked rolled_back. Returns the id
+        now active, or None when nothing changed."""
+        return None
 
     def update_incremental(
         self,

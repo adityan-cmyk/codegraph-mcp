@@ -59,6 +59,44 @@ def _edge_params(snapshot_id: str, edge: GraphEdge) -> tuple:
     )
 
 
+_SELECT_SNAPSHOT = (
+    "SELECT snapshot_id, repository_path, files_indexed, created_at, last_indexed_commit, symbol_set_hash "
+    "FROM index_snapshots "
+)
+
+
+def activate_snapshot_in(cursor, snapshot_id: str) -> bool:
+    """Promote candidate `snapshot_id` with the CALLER's cursor — the build
+    registry runs this in the same transaction as the active-build pointer
+    write, so the served snapshot and the pointer can never disagree.
+
+    The replaced snapshot is kept as 'previous' (rollback target); every
+    other inactive snapshot (older ones, rolled-back ones, candidates left
+    by crashed builds) is deleted. Idempotent: an already-active id is a
+    no-op. Returns False (and changes nothing) when the id does not exist."""
+    cursor.execute(
+        "SELECT snapshot_id, is_active FROM index_snapshots WHERE snapshot_id = %s FOR UPDATE",
+        (snapshot_id,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return False
+    if row["is_active"]:
+        return True
+    cursor.execute("SELECT snapshot_id FROM index_snapshots WHERE is_active = TRUE FOR UPDATE")
+    previous = [r["snapshot_id"] for r in cursor.fetchall()]
+    cursor.execute("UPDATE index_snapshots SET is_active = FALSE, state = 'previous' WHERE is_active = TRUE")
+    cursor.execute(
+        "UPDATE index_snapshots SET is_active = TRUE, state = 'active' WHERE snapshot_id = %s",
+        (snapshot_id,),
+    )
+    cursor.execute(
+        "DELETE FROM index_snapshots WHERE is_active = FALSE AND NOT (snapshot_id = ANY(%s))",
+        (previous,),
+    )
+    return True
+
+
 class PostgresIndexMetadataRepository(IndexMetadataRepository):
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
@@ -127,6 +165,13 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 # INSERT failed on fresh deploys.
                 cursor.execute("ALTER TABLE index_snapshots ADD COLUMN IF NOT EXISTS last_indexed_commit TEXT NOT NULL DEFAULT ''")
                 cursor.execute("ALTER TABLE index_snapshots ADD COLUMN IF NOT EXISTS symbol_set_hash TEXT NOT NULL DEFAULT ''")
+                # Snapshot lifecycle: candidate (staged by a full build, not
+                # served/replayed) -> active -> previous (rollback target) |
+                # rolled_back. Pre-existing rows: the active one becomes
+                # 'active', inactive ones 'previous' (pruned on the next
+                # promotion, which keeps only one previous).
+                cursor.execute("ALTER TABLE index_snapshots ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'previous'")
+                cursor.execute("UPDATE index_snapshots SET state = 'active' WHERE is_active = TRUE AND state <> 'active'")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'")
                 # Single-column key for batched key rotation
@@ -192,6 +237,13 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
             connection.commit()
 
     def replace_snapshot(self, snapshot: IndexSnapshot) -> None:
+        snapshot_id = self.stage_snapshot(snapshot)
+        self.activate_snapshot(snapshot_id)
+
+    def stage_snapshot(self, snapshot: IndexSnapshot) -> str:
+        """Insert `snapshot` as an inactive CANDIDATE. Nothing serves or
+        replays it until activate_snapshot (normally inside the promotion
+        transaction, see activate_snapshot_in)."""
         snapshot_id = uuid4().hex
         created_at = snapshot.created_at or datetime.now(UTC)
 
@@ -207,11 +259,11 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
 
         with self._connect() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("UPDATE index_snapshots SET is_active = FALSE WHERE is_active = TRUE")
                 cursor.execute(
                     """
-                    INSERT INTO index_snapshots (snapshot_id, repository_path, files_indexed, created_at, is_active, last_indexed_commit, symbol_set_hash)
-                    VALUES (%s, %s, %s, %s, TRUE, %s, %s)
+                    INSERT INTO index_snapshots (snapshot_id, repository_path, files_indexed, created_at, is_active,
+                                                 last_indexed_commit, symbol_set_hash, state)
+                    VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'candidate')
                     """,
                     (
                         snapshot_id,
@@ -239,20 +291,89 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                     [_edge_params(snapshot_id, edge) for edge in unique_edges],
                 )
             connection.commit()
+        return snapshot_id
 
-    def load_snapshot(self) -> IndexSnapshot | None:
+    def activate_snapshot(self, snapshot_id: str) -> bool:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                ok = activate_snapshot_in(cursor, snapshot_id)
+            connection.commit()
+        return ok
+
+    def discard_snapshot(self, snapshot_id: str) -> None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                # candidates only — never the active or the rollback target
+                cursor.execute(
+                    "DELETE FROM index_snapshots WHERE snapshot_id = %s AND is_active = FALSE AND state = 'candidate'",
+                    (snapshot_id,),
+                )
+            connection.commit()
+
+    def has_snapshot(self, snapshot_id: str) -> bool:
+        if not snapshot_id:
+            return False
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """
-                    SELECT snapshot_id, repository_path, files_indexed, created_at, last_indexed_commit, symbol_set_hash
-                    FROM index_snapshots
-                    WHERE is_active = TRUE
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """
+                    "SELECT 1 FROM index_snapshots WHERE snapshot_id = %s AND state <> 'candidate'",
+                    (snapshot_id,),
                 )
-                snapshot_row = cursor.fetchone()
+                return cursor.fetchone() is not None
+
+    def restore_previous_snapshot(self, snapshot_id: str | None = None) -> str | None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                target = None
+                if snapshot_id:
+                    cursor.execute(
+                        "SELECT snapshot_id FROM index_snapshots WHERE snapshot_id = %s AND state <> 'candidate'",
+                        (snapshot_id,),
+                    )
+                    row = cursor.fetchone()
+                    target = row["snapshot_id"] if row else None
+                if target is None:
+                    cursor.execute(
+                        "SELECT snapshot_id FROM index_snapshots WHERE is_active = FALSE AND state = 'previous' "
+                        "ORDER BY created_at DESC LIMIT 1"
+                    )
+                    row = cursor.fetchone()
+                    target = row["snapshot_id"] if row else None
+                cursor.execute("SELECT snapshot_id FROM index_snapshots WHERE is_active = TRUE FOR UPDATE")
+                row = cursor.fetchone()
+                active = row["snapshot_id"] if row else None
+                if target is None or target == active:
+                    return None
+                cursor.execute("UPDATE index_snapshots SET is_active = FALSE, state = 'rolled_back' WHERE is_active = TRUE")
+                cursor.execute(
+                    "UPDATE index_snapshots SET is_active = TRUE, state = 'active' WHERE snapshot_id = %s",
+                    (target,),
+                )
+            connection.commit()
+        return target
+
+    def load_snapshot(self, snapshot_id: str | None = None) -> IndexSnapshot | None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                snapshot_row = None
+                if snapshot_id:
+                    cursor.execute(
+                        _SELECT_SNAPSHOT + "WHERE snapshot_id = %s AND state <> 'candidate'",
+                        (snapshot_id,),
+                    )
+                    snapshot_row = cursor.fetchone()
+                if snapshot_row is None:
+                    cursor.execute(
+                        _SELECT_SNAPSHOT + "WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 1"
+                    )
+                    snapshot_row = cursor.fetchone()
+                if snapshot_row is None:
+                    # no active row: the latest promoted snapshot — never an
+                    # unpromoted candidate (that is a failed build's tree)
+                    cursor.execute(
+                        _SELECT_SNAPSHOT + "WHERE state NOT IN ('candidate', 'rolled_back') ORDER BY created_at DESC LIMIT 1"
+                    )
+                    snapshot_row = cursor.fetchone()
                 if snapshot_row is None:
                     return None
 

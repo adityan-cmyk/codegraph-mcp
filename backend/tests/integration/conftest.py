@@ -145,20 +145,15 @@ def _assert_backends_look_fresh() -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def _integration_session():
-    """Session setup: freshness check, lift the reset() guard (only here,
-    only after every guard above passed), pick the embedder."""
+    """Session setup: freshness check, pick the embedder. The real-backend
+    reset() guard (app/core/test_guard.py) allows resets here on its own:
+    it honors CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS=1 only together with
+    CODEGRAPH_INTEGRATION_EPHEMERAL=1 — the same pair guard 1/2 requires."""
     if not INTEGRATION_ENABLED:  # pragma: no cover — directory is not collected then
         pytest.skip("integration guards not satisfied")
     _assert_backends_look_fresh()
 
     mp = pytest.MonkeyPatch()
-    # Real-backend reset() refuses under pytest (app/core/test_guard.py) —
-    # correct everywhere else, but a full build resets its own NEW gen, so
-    # the code under test cannot run with it. Lifted for this session only.
-    import app.core.test_guard as test_guard
-
-    mp.setattr(test_guard, "refuse_reset_under_pytest", lambda backend: None)
-
     from _itest import install_embedder
 
     install_embedder(mp)

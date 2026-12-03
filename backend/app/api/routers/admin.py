@@ -2,7 +2,8 @@
 
 Everything visual lives in Grafana (Prometheus/Loki/Postgres datasources);
 these endpoints are the small mutation set the panel's control card calls:
-runtime rate-limit tuning and cache inspection/flush.
+runtime rate-limit tuning, cache inspection/flush, per-user keys (scopes,
+expiry, rotation) and the tamper-evident audit log (app/core/audit.py).
 
 Auth: the ADMIN_PANEL_TOKEN bearer (constant-time compare). This token is
 SEPARATE from the MCP token, the REST API token, and Grafana's own admin
@@ -17,6 +18,7 @@ import threading
 
 from fastapi import APIRouter, HTTPException, Request
 
+from app.core import audit
 from app.core.client_ip import client_ip
 from app.core.config import settings
 from app.core.token_bucket import peek_tokens, take_tokens
@@ -51,7 +53,12 @@ def _require_admin_token(request: Request) -> None:
         ok = hmac.compare_digest(key, token)
     if not ok:
         take_tokens(bucket_key, _ADMIN_LOGIN_CAPACITY, _ADMIN_LOGIN_REFILL_PER_SEC)
+        audit.record_admin_auth_failure(client_ip(request), str(request.url.path))
         raise HTTPException(status_code=401, detail="admin token required")
+
+
+def _actor(request: Request) -> str:
+    return f"admin@{client_ip(request)}"
 
 
 def _connect():
@@ -140,6 +147,8 @@ def set_rate_limit(request: Request, capacity: int = 60, refill_per_sec: float =
     refill = max(0.1, min(float(refill_per_sec), 50.0))
     set_setting("mcp_capacity", capacity)
     set_setting("mcp_refill", refill)
+    audit.record("admin.rate_limit.set", "mcp", {"mcp_capacity": capacity, "mcp_refill_per_sec": refill},
+                 actor=_actor(request))
     return {"updated": True, "mcp_capacity": capacity, "mcp_refill_per_sec": refill}
 
 
@@ -160,6 +169,7 @@ def cache_flush(request: Request, tag: str = ""):
         removed = invalidate_tags(tag)
     else:
         removed = flush_all()
+    audit.record("admin.cache.flush", tag or "*", {"removed": removed}, actor=_actor(request))
     return {"removed": removed, "tag": tag or None}
 
 
@@ -169,10 +179,25 @@ def cache_flush(request: Request, tag: str = ""):
 # without rotating everyone. The plaintext key is returned ONCE at creation.
 
 
+_MAX_TTL_DAYS = 3650
+
+
+def _ttl(ttl_days: int | None) -> int | None:
+    if ttl_days is None:
+        return None
+    if ttl_days < 0 or ttl_days > _MAX_TTL_DAYS:
+        raise HTTPException(status_code=422, detail=f"ttl_days must be 0 (never) .. {_MAX_TTL_DAYS}")
+    return int(ttl_days)
+
+
 @router.post("/users")
-def create_user_key(request: Request, user_name: str = "", user_email: str = ""):
+def create_user_key(request: Request, user_name: str = "", user_email: str = "",
+                    scopes: str = "", ttl_days: int | None = None):
+    """scopes: comma list of read,feedback,index (default read,feedback);
+    ttl_days: lifetime (default KEY_DEFAULT_TTL_DAYS, 0 = never expires)."""
     _require_admin_token(request)
     from app.core.client_tokens import create_user_key as _create
+    from app.core.scopes import normalize_scopes
 
     user_name = user_name.strip()
     user_email = user_email.strip()
@@ -180,7 +205,14 @@ def create_user_key(request: Request, user_name: str = "", user_email: str = "")
         raise HTTPException(status_code=422, detail="user_name required (max 120 chars)")
     if "@" not in user_email or len(user_email) > 254:
         raise HTTPException(status_code=422, detail="user_email required (valid address)")
-    row = _create(user_name, user_email)
+    try:
+        wanted = normalize_scopes(scopes) if scopes.strip() else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    row = _create(user_name, user_email, wanted, _ttl(ttl_days))
+    audit.record("user_key.create", f"user_key:{row['id']}",
+                 {"token_prefix": row["token_prefix"], "user_email": row["user_email"],
+                  "scopes": row["scopes"], "expires_at": row["expires_at"]}, actor=_actor(request))
     # row["token"] is the only time the plaintext exists outside the client.
     return {
         "created": True,
@@ -188,6 +220,8 @@ def create_user_key(request: Request, user_name: str = "", user_email: str = "")
         "user_name": row["user_name"],
         "user_email": row["user_email"],
         "token_prefix": row["token_prefix"],
+        "scopes": row["scopes"],
+        "expires_at": row["expires_at"],
         "token": row["token"],
         "note": "store this key now — it is not retrievable later",
     }
@@ -208,4 +242,66 @@ def revoke_user_key(request: Request, key_id: int):
 
     if not _revoke(key_id):
         raise HTTPException(status_code=404, detail="no such key id")
+    audit.record("user_key.revoke", f"user_key:{key_id}", {}, actor=_actor(request))
     return {"revoked": True, "id": key_id}
+
+
+@router.put("/users/{key_id}/expiry")
+def set_user_key_expiry(request: Request, key_id: int, days: int = 90):
+    """Expire the key `days` from now (0 = never). Extends or shortens."""
+    _require_admin_token(request)
+    from app.core.client_tokens import get_user_key, set_user_key_expiry as _set
+
+    days = _ttl(days)
+    before = get_user_key(key_id)
+    row = _set(key_id, days)
+    if row is None:
+        raise HTTPException(status_code=404, detail="no such key id")
+    audit.record("user_key.expiry", f"user_key:{key_id}",
+                 {"from": before.get("expires_at") if before else None, "to": row["expires_at"], "days": days},
+                 actor=_actor(request))
+    return {"updated": True, "id": key_id, "expires_at": row["expires_at"], "expired": row["expired"]}
+
+
+@router.post("/users/{key_id}/rotate")
+def rotate_user_key(request: Request, key_id: int, ttl_days: int | None = None):
+    """Issue a new secret for an active key; the old secret stops working
+    immediately. Scopes and (unless ttl_days is given) expiry are kept.
+    The new plaintext key is returned ONCE."""
+    _require_admin_token(request)
+    from app.core.client_tokens import rotate_user_key as _rotate
+
+    row = _rotate(key_id, _ttl(ttl_days))
+    if row is None:
+        raise HTTPException(status_code=404, detail="no such active key id")
+    audit.record("user_key.rotate", f"user_key:{key_id}",
+                 {"token_prefix": row["token_prefix"], "expires_at": row["expires_at"]}, actor=_actor(request))
+    return {
+        "rotated": True,
+        "id": key_id,
+        "user_name": row["user_name"],
+        "user_email": row["user_email"],
+        "token_prefix": row["token_prefix"],
+        "scopes": row["scopes"],
+        "expires_at": row["expires_at"],
+        "token": row["token"],
+        "note": "store this key now — it is not retrievable later; the previous key no longer works",
+    }
+
+
+# --- Audit log -----------------------------------------------------------------
+
+
+@router.get("/audit")
+def list_audit_events(request: Request, limit: int = 100, before: int | None = None):
+    """Newest first, details decrypted. Page with before=<smallest id seen>."""
+    _require_admin_token(request)
+    events = audit.list_events(limit=limit, before=before)
+    return {"events": events, "next_before": events[-1]["id"] if events else None}
+
+
+@router.get("/audit/verify")
+def verify_audit_chain(request: Request):
+    """Walk the hash chain from genesis; report the first broken link."""
+    _require_admin_token(request)
+    return audit.verify_chain()

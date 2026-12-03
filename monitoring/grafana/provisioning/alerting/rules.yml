@@ -117,3 +117,624 @@ groups:
       summary: '>5% of tool calls erroring for 5m outside index rebuilds'
     labels:
       severity: warning
+- orgId: 1
+  name: codegraph-slo
+  folder: codegraph
+  interval: 1m
+  rules:
+  - uid: mcp-tool-latency-p95
+    title: "MCP tool p95 latency > 5s"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "histogram_quantile(0.95, sum by (le) (rate(mcp_tool_latency_ms_bucket[10m]))) * (1 - clamp_max(max(index_rebuild_in_progress) or vector(0), 1))"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 5000
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 10m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "p95 MCP tool latency above 5s for 10m (outside index rebuilds)"
+    labels:
+      severity: warning
+  - uid: mcp-tool-error-rate-10pct
+    title: "MCP tool error rate > 10%"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "(sum(rate(mcp_tool_calls_total{status=\"error\"}[10m])) / clamp_min(sum(rate(mcp_tool_calls_total[10m])), 0.001)) * (1 - clamp_max(max(index_rebuild_in_progress) or vector(0), 1))"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 0.1
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 10m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: ">10% of MCP tool calls erroring for 10m (outside index rebuilds)"
+    labels:
+      severity: critical
+  - uid: index-commits-behind
+    title: "Index behind HEAD (commits)"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "max(index_commits_behind)"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 50
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 30m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "index is >50 commits behind repo HEAD for 30m \u2014 incremental ingest / nightly sync not keeping up"
+    labels:
+      severity: warning
+  - uid: index-last-build-stale
+    title: "No successful index build in 36h"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "time() - max(index_last_build_success_timestamp_seconds)"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 129600
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 15m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "newest build that went active is older than 36h (build_registry)"
+    labels:
+      severity: warning
+  - uid: index-build-failures
+    title: "Index build failed"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "max(index_build_failures_1h)"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 0
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 0s
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "a build was marked failed in the last hour (build_registry; eval-gate refusals included) \u2014 check the Build History panel"
+    labels:
+      severity: warning
+  - uid: index-eval-gate-refusal
+    title: "Eval gate refused a build"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "max(index_eval_gate_refusals_24h)"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 0
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 0s
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "golden-eval gate refused to promote a full build in the last 24h (MRR drop); serving build unchanged \u2014 see build_registry.metadata.eval_gate"
+    labels:
+      severity: warning
+  - uid: encryption-rotation-incomplete
+    title: "Encryption key rotation incomplete for 7d"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "min_over_time((sum(encrypted_values_by_key{key_id!=\"<null>\"} unless on(key_id) encryption_active_key_info) and on() (count(encryption_active_key_info) > 0))[7d:1h])"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 0
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 1h
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "values under a non-active key id (or plaintext) for 7 days \u2014 run the rotation (docs/encryption.md#rotation-runbook) before retiring the old key"
+    labels:
+      severity: warning
+  - uid: encryption-key-too-old
+    title: "Active encryption key older than max age"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "((time() - max(encryption_active_key_created_timestamp_seconds)) / 86400) - max(encryption_key_max_age_days > 0)"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 0
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 1h
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "active data-encryption key is older than ENCRYPTION_KEY_MAX_AGE_DAYS \u2014 rotate it (docs/encryption.md#rotation-runbook)"
+    labels:
+      severity: warning
+  - uid: backup-local-stale
+    title: "Local Postgres backup older than 26h"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "time() - max(backup_last_success_timestamp_seconds{kind=\"local\"})"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 93600
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 15m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "no restore-tested local Postgres backup in 26h \u2014 check cron + logs/backup.log"
+    labels:
+      severity: critical
+  - uid: backup-offsite-stale
+    title: "Off-host backup older than 26h"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "time() - max(backup_last_success_timestamp_seconds{kind=\"offsite\"})"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 93600
+            type: gt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 15m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "no verified off-host (rclone) backup in 26h \u2014 check logs/backup.log offsite: lines"
+    labels:
+      severity: critical
+  - uid: datastore-down
+    title: "Datastore probe failing"
+    condition: B
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 300
+        to: 0
+      datasourceUid: prometheus
+      model:
+        datasource:
+          type: prometheus
+          uid: prometheus
+        editorMode: code
+        expr: "min by (instance) (probe_success{instance=~\"postgres:5432|redis:6379|http://neo4j:7474|http://weaviate:8080/v1/.well-known/ready\"})"
+        instant: true
+        intervalMs: 60000
+        legendFormat: __auto
+        maxDataPoints: 43200
+        range: false
+        refId: A
+    - refId: B
+      datasourceUid: __expr__
+      model:
+        conditions:
+        - evaluator:
+            params:
+            - 1
+            type: lt
+          operator:
+            type: and
+          query:
+            params:
+            - B
+          reducer:
+            params: []
+            type: last
+          type: query
+        datasource:
+          type: __expr__
+          uid: __expr__
+        expression: A
+        intervalMs: 1000
+        maxDataPoints: 43200
+        reducer: last
+        refId: B
+        settings:
+          mode: dropNN
+        type: threshold
+    for: 3m
+    noDataState: OK
+    execErrState: Error
+    annotations:
+      summary: "blackbox probe of {{ $labels.instance }} failing for 3m"
+    labels:
+      severity: critical

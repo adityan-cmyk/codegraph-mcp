@@ -37,6 +37,11 @@ alert() {
     send_alert "$1" "$2" >> "$LOG" 2>&1 || log "ALERT EMAIL FAILED for: $1"
 }
 
+# backups/status/local.status -> backup_last_success_timestamp_seconds{kind="local"}
+status_failed() {
+    write_backup_status local failed "$1" >> "$LOG" 2>&1 || log "could not write local status file"
+}
+
 mkdir -p "$BACKUP_DIR"
 STAMP=$(date +%Y%m%d-%H%M%S)
 
@@ -50,6 +55,7 @@ done
 if [ "${#AGE_ARGS[@]}" -gt 0 ]; then
     if ! command -v age >/dev/null 2>&1; then
         log "BACKUP FAILED — BACKUP_AGE_RECIPIENTS set but the age binary is not installed"
+        status_failed "age not installed"
         alert "[codegraph ALERT] Postgres backup FAILED" "age is not installed on the host; no dump written at $STAMP. Install age (apt install age)."
         exit 1
     fi
@@ -63,6 +69,7 @@ elif [ "${ALLOW_PLAINTEXT:-0}" = "1" ]; then
     unseal() { cat; }
 else
     log "BACKUP REFUSED — BACKUP_AGE_RECIPIENTS unset and BACKUP_ALLOW_PLAINTEXT is not 1"
+    status_failed "refused: no BACKUP_AGE_RECIPIENTS"
     alert "[codegraph ALERT] Postgres backup REFUSED (no encryption recipients)" "No dump written at $STAMP: set BACKUP_AGE_RECIPIENTS in .env (see docs/encryption.md), or BACKUP_ALLOW_PLAINTEXT=1 to accept plaintext dumps."
     exit 1
 fi
@@ -82,6 +89,7 @@ if ! docker exec "$CONTAINER" pg_dump -U "$PG_USER" "$DB" 2>> "$LOG" | gzip | se
     # a partial file would look like a fresh backup to the staleness check
     rm -f "$DUMP"
     log "BACKUP FAILED — pg_dump error"
+    status_failed "pg_dump error"
     alert "[codegraph ALERT] Postgres backup FAILED" "pg_dump failed at $STAMP. Check logs/backup.log."
     exit 1
 fi
@@ -96,6 +104,7 @@ psql_q() { docker exec -i "$CONTAINER" psql -U "$PG_USER" -v ON_ERROR_STOP=1 "$@
 drop_scratch() { psql_q -d postgres -q -c "DROP DATABASE IF EXISTS $SCRATCH_DB;" >> "$LOG" 2>&1 || log "could not drop $SCRATCH_DB"; }
 restore_failed() {
     log "RESTORE TEST FAILED — $1"
+    status_failed "restore test: $1"
     alert "[codegraph ALERT] Postgres restore test FAILED" "Backup $STAMP ($SIZE): $1. The dump is kept but is NOT verified restorable. Check logs/backup.log."
     exit 1
 }
@@ -126,12 +135,25 @@ if echo "$COUNTS" | grep -q "index_snapshot:0"; then
 fi
 
 log "restore test passed: $(echo "$COUNTS" | tr '\n' ' ')"
+write_backup_status local ok "$(basename "$DUMP") ($SIZE) restore-tested" >> "$LOG" 2>&1 \
+    || log "could not write local status file"
 
 # Retention: keep KEEP_DAYS of dailies.
 DELETED=$(find "$BACKUP_DIR" -name "oncall-*.sql.gz*" -mtime +$KEEP_DAYS -print -delete | wc -l)
 log "retention: removed $DELETED old dumps"
 
-# Off-site copy — OPTIONAL, disabled by default.
+# Off-host replication with rclone (encrypted *.age files only; verified,
+# 30-day remote retention, own alert + status file) — scripts/backup-offsite.sh.
+# Enabled by BACKUP_OFFSITE_REMOTE (e.g. b2:bucket/codegraph) in .env. A
+# failure there alerts on its own and never fails the local backup.
+if [ -n "$(env_get BACKUP_OFFSITE_REMOTE)" ]; then
+    log "off-host replication: scripts/backup-offsite.sh $DUMP"
+    scripts/backup-offsite.sh "$DUMP" || log "off-host replication FAILED (alerted; see offsite: lines above)"
+fi
+
+# Legacy rsync off-site copy — OPTIONAL, disabled by default (prefer
+# BACKUP_OFFSITE_REMOTE above: it refuses plaintext, verifies and exports a
+# freshness metric).
 # Backups on the same machine as Postgres die with the machine. To make them
 # protective, copy the nightly dump elsewhere (another tailnet box, a NAS,
 # anything you own). Enable in .env:

@@ -125,7 +125,8 @@ def get_blast_radius(symbol_id: str, usage_modes_filter: list[str] | None = None
         result["downstream_by_module"] = _by_module(downstream)
         result["used_by_by_module"] = _by_module(used_by)
         result["uses_by_module"] = _by_module(uses)
-        for key in ("upstream", "downstream", "used_by", "uses", "used_by_modes", "uses_modes"):
+        for key in ("upstream", "downstream", "used_by", "uses", "used_by_modes", "uses_modes",
+                    "upstream_modes", "downstream_modes"):
             result.pop(key, None)
         summary = _attach_stale_warning(result)
         cache_set("blast_radius", cache_args, summary, ttl=3600, tags=["graph"])
@@ -139,6 +140,11 @@ def get_blast_radius(symbol_id: str, usage_modes_filter: list[str] | None = None
     result["uses"] = list(dict.fromkeys(uses))[:_MAX_PER_DIRECTION]
     result["used_by_modes"] = result.get("used_by_modes", {})
     result["uses_modes"] = result.get("uses_modes", {})
+    # usage modes on CALLS edges (http_route links: ["http_route",
+    # "route:GET /x"]) — only callers/callees whose edge carries modes
+    kept_up, kept_down = set(result["upstream"]), set(result["downstream"])
+    result["upstream_modes"] = {s: m for s, m in (result.get("upstream_modes") or {}).items() if s in kept_up}
+    result["downstream_modes"] = {s: m for s, m in (result.get("downstream_modes") or {}).items() if s in kept_down}
 
     if usage_modes_filter:
         used_by_modes = result.get("used_by_modes", {})
@@ -164,10 +170,27 @@ def get_blast_radius(symbol_id: str, usage_modes_filter: list[str] | None = None
             "uses_matches": sum(
                 1 for s, m in uses_modes.items() if any(x in m for x in usage_modes_filter)
             ),
+            # CALLS edges are reported, not removed: the caller lists keep
+            # their meaning; these count callers/callees whose CALLS edge
+            # carries a requested mode (e.g. http_route)
+            "upstream_matches": sum(
+                1 for s, m in result["upstream_modes"].items() if any(x in m for x in usage_modes_filter)
+            ),
+            "downstream_matches": sum(
+                1 for s, m in result["downstream_modes"].items() if any(x in m for x in usage_modes_filter)
+            ),
+        }
+        result["upstream_modes"] = {
+            s: m for s, m in result["upstream_modes"].items() if any(x in m for x in usage_modes_filter)
+        }
+        result["downstream_modes"] = {
+            s: m for s, m in result["downstream_modes"].items() if any(x in m for x in usage_modes_filter)
         }
 
     usage_modes: dict[str, int] = {}
-    for mode_list in list(result.get("used_by_modes", {}).values()) + list(result.get("uses_modes", {}).values()):
+    for mode_list in (list(result.get("used_by_modes", {}).values()) + list(result.get("uses_modes", {}).values())
+                      + list(result.get("upstream_modes", {}).values())
+                      + list(result.get("downstream_modes", {}).values())):
         for mode in mode_list:
             usage_modes[mode] = usage_modes.get(mode, 0) + 1
     result["usage_mode_summary"] = usage_modes
@@ -490,6 +513,12 @@ def traverse_graph(symbol_id: str, depth: int = 1, summary_only: bool = False, e
         nb["downstream"] = nb.get("downstream", [])[:_MAX_PER_DIRECTION]
         nb["used_by"] = nb.get("used_by", [])[:_MAX_PER_DIRECTION]
         nb["uses"] = nb.get("uses", [])[:_MAX_PER_DIRECTION]
+        # per-edge usage modes (USES and mode-carrying CALLS, e.g.
+        # http_route) restricted to the neighbors actually returned
+        for key, listed in (("upstream_modes", "upstream"), ("downstream_modes", "downstream"),
+                            ("used_by_modes", "used_by"), ("uses_modes", "uses")):
+            kept = set(nb[listed])
+            nb[key] = {s: m for s, m in (nb.get(key) or {}).items() if s in kept}
         capped_neighborhoods.append(nb)
 
     total_neighborhoods = len(neighborhoods)
@@ -587,6 +616,8 @@ def get_blast_radius_detailed(symbol_id: str) -> dict[str, object]:
 
     used_by_modes = br.get("used_by_modes", {})
     uses_modes = br.get("uses_modes", {})
+    upstream_modes = br.get("upstream_modes", {})
+    downstream_modes = br.get("downstream_modes", {})
 
     try:
         from app.rag.retrieval.graph import graph_index as _gi
@@ -595,10 +626,17 @@ def get_blast_radius_detailed(symbol_id: str) -> dict[str, object]:
     except Exception:
         provenance = {}
 
+    def _call_entry(sym: str, modes_map: dict) -> dict:
+        entry = {"symbol_id": sym, "confidence": "high", "edge_type": "calls", "via": provenance.get(sym, "regex")}
+        if modes_map.get(sym):
+            # CALLS edges carry modes only when meaningful (http_route links)
+            entry["usage_modes"] = modes_map[sym]
+        return entry
+
     for sym in br.get("upstream", []):
-        detailed["upstream"].append({"symbol_id": sym, "confidence": "high", "edge_type": "calls", "via": provenance.get(sym, "regex")})
+        detailed["upstream"].append(_call_entry(sym, upstream_modes))
     for sym in br.get("downstream", []):
-        detailed["downstream"].append({"symbol_id": sym, "confidence": "high", "edge_type": "calls", "via": provenance.get(sym, "regex")})
+        detailed["downstream"].append(_call_entry(sym, downstream_modes))
     for sym in br.get("used_by", []):
         modes = used_by_modes.get(sym, ["reference"])
         detailed["used_by"].append({"symbol_id": sym, "confidence": "medium", "edge_type": "type_reference", "usage_modes": modes, "via": provenance.get(sym, "regex")})

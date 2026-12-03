@@ -230,7 +230,7 @@ class RustOverlayTestCase(unittest.TestCase):
         self.assertIn("refused", ov["fallback_files"][0]["reason"])
 
     def test_file_limit_and_disable(self) -> None:
-        with patch.dict("os.environ", {"CODEGRAPH_PR_OVERLAY_MAX_FILES": "1"}):
+        with patch("app.core.config.settings.codegraph_pr_overlay_max_files", 1):
             out = self._run({"src/lib.rs": RUST_LIB, "src/other.rs": RUST_OTHER}, RUST_DIFF)
         ov = out["overlay"]
         self.assertEqual(ov["status"], "partial")

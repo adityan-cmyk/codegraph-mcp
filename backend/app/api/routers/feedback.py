@@ -161,5 +161,7 @@ def rollback_build(reason: str = "manual rollback") -> dict[str, object]:
     This is the idempotency mechanism: if a new build produces worse results,
     we revert to the previous build's data without re-indexing.
     """
+    from app.core import audit
     from app.rag.indexing_service import rollback_last_build
+    audit.record("index.rollback", "", {"reason": reason})
     return rollback_last_build(reason=reason)

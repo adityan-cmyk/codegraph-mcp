@@ -77,6 +77,11 @@ class GraphNeighborhood(BaseModel):
     uses: list[str] = Field(default_factory=list)
     used_by_modes: dict[str, list[str]] = Field(default_factory=dict)
     uses_modes: dict[str, list[str]] = Field(default_factory=dict)
+    # usage modes carried by CALLS edges (e.g. ["http_route", "route:GET /x"]
+    # on cross-language HTTP links). Only edges WITH modes appear — a plain
+    # call has none.
+    upstream_modes: dict[str, list[str]] = Field(default_factory=dict)
+    downstream_modes: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class GraphEdge(BaseModel):

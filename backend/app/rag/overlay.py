@@ -26,7 +26,7 @@ Bounded (files, bytes per file, total bytes, list sizes) and read-only: it
 reads source files under the checkout root and the index snapshot, and never
 writes anything.
 
-Limits are read from the environment (not yet in Settings):
+Limits come from Settings (app/core/config.py), env-overridable:
   CODEGRAPH_PR_OVERLAY_MAX_FILES        default 50
   CODEGRAPH_PR_OVERLAY_MAX_FILE_BYTES   default 1_000_000
   CODEGRAPH_PR_OVERLAY_MAX_TOTAL_BYTES  default 8_000_000
@@ -35,7 +35,6 @@ Limits are read from the environment (not yet in Settings):
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,19 +46,21 @@ logger = logging.getLogger(__name__)
 _MAX_LIST = 50
 
 
-def _env_int(name: str, default: int) -> int:
+def _positive(value, default: int) -> int:
     try:
-        value = int(os.environ.get(name, "") or default)
-    except ValueError:
+        value = int(value)
+    except (TypeError, ValueError):
         return default
     return value if value > 0 else default
 
 
 def overlay_limits() -> dict[str, int]:
+    from app.core.config import settings
+
     return {
-        "max_files": _env_int("CODEGRAPH_PR_OVERLAY_MAX_FILES", 50),
-        "max_file_bytes": _env_int("CODEGRAPH_PR_OVERLAY_MAX_FILE_BYTES", 1_000_000),
-        "max_total_bytes": _env_int("CODEGRAPH_PR_OVERLAY_MAX_TOTAL_BYTES", 8_000_000),
+        "max_files": _positive(settings.codegraph_pr_overlay_max_files, 50),
+        "max_file_bytes": _positive(settings.codegraph_pr_overlay_max_file_bytes, 1_000_000),
+        "max_total_bytes": _positive(settings.codegraph_pr_overlay_max_total_bytes, 8_000_000),
         "max_list": _MAX_LIST,
     }
 

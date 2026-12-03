@@ -2,6 +2,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from app.core import audit
 from app.core.config import settings
 from app.rag.indexing_service import EvalGateRefusedError, IndexingSecurityError, RebuildInProgressError, index_rust_repository, replay_indexes_from_storage, resolve_repository_path, semantic_rebuild_is_in_progress, reindex_semantic_only
 from app.rag.ingestion.git_ingestor import ingest_incremental, get_last_indexed_commit, get_current_head
@@ -72,6 +73,7 @@ async def index_repository(payload: IndexRepositoryRequest) -> IndexingResult:
         if not target.exists():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository path was not found.")
         return _enqueue("full_rebuild", {"repository_path": str(target)})
+    audit.record("index.rebuild", payload.repository_path, {"mode": "embedded"})
     try:
         return await asyncio.to_thread(index_rust_repository, payload.repository_path)
     except FileNotFoundError as exc:
@@ -90,6 +92,7 @@ async def index_repository(payload: IndexRepositoryRequest) -> IndexingResult:
 def rebuild_semantic_index() -> IndexingResult:
     if _external_indexer():
         return _enqueue("semantic_rebuild")
+    audit.record("index.semantic_rebuild", "", {"mode": "embedded"})
     result = reindex_semantic_only()
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No persisted index snapshot was found.")
@@ -109,6 +112,7 @@ def replay_indexes() -> IndexingResult:
     follows the active-build pointer — the safe form of the same thing."""
     if _external_indexer():
         return _enqueue("replay")
+    audit.record("index.replay", "", {"mode": "embedded"})
     try:
         result = replay_indexes_from_storage()
     except RebuildInProgressError as exc:
@@ -196,6 +200,7 @@ def get_graph_neighborhood(symbol_id: str, depth: int = 1) -> GraphQueryResponse
 def incremental_ingest() -> dict:
     if _external_indexer():
         return _enqueue("incremental_ingest")
+    audit.record("index.ingest", "", {"mode": "embedded"})
     try:
         return ingest_incremental()
     except Exception as exc:

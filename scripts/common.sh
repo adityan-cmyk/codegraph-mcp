@@ -32,3 +32,32 @@ from app.core.notifications import send_email
 sys.exit(0 if send_email(subject=os.environ["SUBJECT"], body_html=os.environ["BODY"]) else 1)
 '
 }
+
+# write_backup_status KIND ok|failed [DETAIL]  — record a backup outcome in
+# ${BACKUP_STATUS_DIR:-backups/status}/KIND.status (key=value lines). The
+# backend reads it (./backups is mounted ro at /backups) and exports
+# backup_last_success_timestamp_seconds{kind} / backup_last_attempt_ok{kind}.
+# A failure keeps the previous last_success_ts. Written atomically (tmp + mv)
+# and world-readable (the container user is not the host user).
+write_backup_status() {
+    local kind="$1" status="$2" detail="${3:-}" dir="${BACKUP_STATUS_DIR:-backups/status}"
+    local now prev_success="" file tmp
+    now="$(date +%s)"
+    file="$dir/$kind.status"
+    mkdir -p "$dir" || return 1
+    chmod 755 "$dir" 2>/dev/null || true
+    if [ -f "$file" ]; then
+        prev_success="$(grep -E '^last_success_ts=[0-9]+$' "$file" | tail -n1 | cut -d= -f2 || true)"
+    fi
+    if [ "$status" = "ok" ]; then prev_success="$now"; fi
+    detail="$(printf '%s' "$detail" | tr '\n\r' '  ' | cut -c1-300)"
+    tmp="$(mktemp "$dir/.$kind.status.XXXXXX")" || return 1
+    {
+        echo "last_attempt_ts=$now"
+        echo "last_status=$status"
+        if [ -n "$prev_success" ]; then echo "last_success_ts=$prev_success"; fi
+        echo "detail=$detail"
+    } > "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$file"
+}

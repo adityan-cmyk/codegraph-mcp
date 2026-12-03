@@ -877,3 +877,34 @@ def notify_new_client(client_ip: str, path: str, user_agent: str = "", user_name
               "If you don't recognize it, rotate <code>MCP_AUTH_TOKEN</code> immediately.</div>"
         ),
     )
+
+
+def notify_expiring_keys(within_days: int = 7) -> int:
+    """Daily (reinforcement/indexer prune tick): email the admins a list of
+    active per-user keys expiring within ``within_days``. Returns how many
+    keys were listed (0 = no email sent)."""
+    from app.core.client_tokens import keys_expiring_within
+
+    keys = keys_expiring_within(within_days)
+    if not keys:
+        return 0
+    rows = "".join(
+        "<tr>"
+        f"<td>{_e(k.get('id'))}</td>"
+        f"<td>{_e(k.get('user_name'))} &lt;{_e(k.get('user_email'))}&gt;</td>"
+        f"<td><code>{_e(k.get('token_prefix'))}</code></td>"
+        f"<td>{_e(', '.join(k.get('scopes') or []))}</td>"
+        f"<td>{_e((k.get('expires_at') or '')[:16].replace('T', ' '))} UTC</td>"
+        "</tr>"
+        for k in keys
+    )
+    send_email(
+        subject=f"[codegraph] {len(keys)} user key(s) expire within {within_days} days",
+        body_html=(
+            "<table><tr><th>id</th><th>user</th><th>prefix</th><th>scopes</th><th>expires</th></tr>"
+            f"{rows}</table>"
+            "<div class='footer'>Extend: <code>PUT /api/admin/users/{id}/expiry?days=90</code> · "
+            "rotate: <code>POST /api/admin/users/{id}/rotate</code> (or the Grafana user-key panel).</div>"
+        ),
+    )
+    return len(keys)

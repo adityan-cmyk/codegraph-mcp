@@ -15,8 +15,12 @@ class InMemoryGraphIndex:
         # rust-analyzer) or "regex" (extractor-guessed). Per-source, because
         # SCIP refinement replaces a covered symbol's edges wholesale.
         self._edge_source: dict[str, str] = {}
+        # usage modes on CALLS edges, keyed (caller, callee) — only edges
+        # that carry modes (http_route links, ...)
+        self._call_modes: dict[tuple[str, str], list[str]] = {}
 
     def reset(self) -> None:
+        self._call_modes.clear()
         self._upstream.clear()
         self._downstream.clear()
         self._used_by.clear()
@@ -44,6 +48,8 @@ class InMemoryGraphIndex:
             self._used_by.pop(sid, None)
             self._metadata.pop(sid, None)
             self._edge_source.pop(sid, None)
+        for key in [k for k in self._call_modes if k[0] in gone or k[1] in gone]:
+            del self._call_modes[key]
         for targets in self._downstream.values():
             targets -= gone
         for targets in self._uses.values():
@@ -58,8 +64,12 @@ class InMemoryGraphIndex:
         # scaffolding for unresolved callees) would poison the hash.
         return set(self._metadata)
 
-    def upsert_symbol(self, symbol_id: str, *, calls: list[str] | None = None, called_by: list[str] | None = None, uses: list[str] | None = None, used_by: list[str] | None = None, uses_with_modes: list[tuple[str, list[str]]] | None = None, metadata: dict | None = None, edge_source: str = "regex") -> None:
+    def upsert_symbol(self, symbol_id: str, *, calls: list[str] | None = None, called_by: list[str] | None = None, uses: list[str] | None = None, used_by: list[str] | None = None, uses_with_modes: list[tuple[str, list[str]]] | None = None, metadata: dict | None = None, edge_source: str = "regex", call_modes: dict[str, list[str]] | None = None) -> None:
         self._downstream.setdefault(symbol_id, set()).update(calls or [])
+        for target in calls or []:
+            modes = (call_modes or {}).get(target)
+            if modes:
+                self._call_modes[(symbol_id, target)] = list(modes)
         # Mirror CALLS into the callee's upstream, same as USES below —
         # Neo4j derives both directions from the stored edge.
         for target in calls or []:
@@ -95,12 +105,18 @@ class InMemoryGraphIndex:
         return out
 
     def get_blast_radius(self, symbol_id: str) -> GraphNeighborhood:
+        upstream = sorted(self._upstream.get(symbol_id, set()))
+        downstream = sorted(self._downstream.get(symbol_id, set()))
         return GraphNeighborhood(
             symbol_id=symbol_id,
-            upstream=sorted(self._upstream.get(symbol_id, set())),
-            downstream=sorted(self._downstream.get(symbol_id, set())),
+            upstream=upstream,
+            downstream=downstream,
             used_by=sorted(self._used_by.get(symbol_id, set())),
             uses=sorted(self._uses.get(symbol_id, set())),
+            upstream_modes={c: list(self._call_modes[(c, symbol_id)]) for c in upstream
+                            if (c, symbol_id) in self._call_modes},
+            downstream_modes={t: list(self._call_modes[(symbol_id, t)]) for t in downstream
+                              if (symbol_id, t) in self._call_modes},
         )
 
     def get_neighbors(self, symbol_id: str, depth: int = 1) -> GraphNeighborhood:

@@ -26,10 +26,12 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     # Fail closed at boot outside local: both auth layers fall open when their
     # token is unset, so a half-configured .env must not reach production.
+    from app.core.scopes import api_shared_tokens, mcp_shared_tokens
+
     if settings.environment != "local":
         missing = [
             name for name, val in
-            (("MCP_AUTH_TOKEN", settings.mcp_auth_token), ("API_AUTH_TOKEN", settings.api_auth_token))
+            (("MCP_AUTH_TOKEN[S]", mcp_shared_tokens()), ("API_AUTH_TOKEN[S]", api_shared_tokens()))
             if not val
         ]
         if missing:
@@ -110,7 +112,7 @@ async def lifespan(app: FastAPI):
         settings.readonly_mcp_port,
     )
 
-    if not settings.api_auth_token:
+    if not api_shared_tokens():
         logger.warning(
             "=" * 70 + "\n"
             "WARNING: API_AUTH_TOKEN is not set — the API server on port 8000\n"
@@ -247,8 +249,10 @@ def detailed_health() -> dict[str, object]:
 
 @app.get("/api/metrics")
 def get_metrics():
+    from app.core import ops_gauges
     from app.core.prom_metrics import exposition
 
+    ops_gauges.refresh()  # throttled; index/backup/encryption gauges for alerting
     body, content_type = exposition()
     return Response(content=body, media_type=content_type)
 

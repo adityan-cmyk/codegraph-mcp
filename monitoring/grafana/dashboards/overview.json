@@ -739,6 +739,530 @@
       }
     },
     {
+      "id": 60,
+      "type": "row",
+      "title": "SLOs & ops alerts (thresholds match alerting/rules.yml)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 131
+      },
+      "panels": []
+    },
+    {
+      "id": 61,
+      "type": "stat",
+      "title": "MCP tool p95 latency (10m)",
+      "description": "Alert: > 5s for 10m (outside index rebuilds)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 132
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(mcp_tool_latency_ms_bucket[10m])))",
+          "legendFormat": "p95",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 2500
+              },
+              {
+                "color": "red",
+                "value": 5000
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 62,
+      "type": "stat",
+      "title": "MCP tool error rate (10m)",
+      "description": "Alert: > 10% for 10m (warning at > 5% for 5m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 132
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(mcp_tool_calls_total{status=\"error\"}[10m])) / clamp_min(sum(rate(mcp_tool_calls_total[10m])), 0.001)",
+          "legendFormat": "errors",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.05
+              },
+              {
+                "color": "red",
+                "value": 0.1
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 63,
+      "type": "stat",
+      "title": "Index drift",
+      "description": "Alert: > 50 commits behind for 30m",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 132
+      },
+      "targets": [
+        {
+          "expr": "index_commits_behind",
+          "legendFormat": "commits behind HEAD",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 10
+              },
+              {
+                "color": "red",
+                "value": 50
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 64,
+      "type": "stat",
+      "title": "Last successful build (age)",
+      "description": "Alert: > 36h",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 132
+      },
+      "targets": [
+        {
+          "expr": "time() - index_last_build_success_timestamp_seconds",
+          "legendFormat": "age",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 86400
+              },
+              {
+                "color": "red",
+                "value": 129600
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 65,
+      "type": "stat",
+      "title": "Build failures (1h) / eval-gate refusals (24h)",
+      "description": "Alert: any build failure in 1h; any eval-gate refusal in 24h (build_registry)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 137
+      },
+      "targets": [
+        {
+          "expr": "index_build_failures_1h",
+          "legendFormat": "failed 1h",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        },
+        {
+          "expr": "index_eval_gate_refusals_24h",
+          "legendFormat": "refused 24h",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 66,
+      "type": "stat",
+      "title": "Backup age",
+      "description": "Last restore-tested local dump / last verified off-host upload. Alert: > 26h",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 137
+      },
+      "targets": [
+        {
+          "expr": "time() - backup_last_success_timestamp_seconds",
+          "legendFormat": "{{kind}}",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 86400
+              },
+              {
+                "color": "red",
+                "value": 93600
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 67,
+      "type": "stat",
+      "title": "Values under non-active keys",
+      "description": "Rows still under an old key id or plaintext (refreshed every 6h). Alert: > 0 for 7 days. Empty = encryption passthrough",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 137
+      },
+      "targets": [
+        {
+          "expr": "sum(encrypted_values_by_key{key_id!=\"<null>\"} unless on(key_id) encryption_active_key_info) or on() (vector(0) and on() count(encryption_active_key_info))",
+          "legendFormat": "pending rotation",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 68,
+      "type": "stat",
+      "title": "Datastores (blackbox, 1 = up)",
+      "description": "Alert: any probe failing for 3m",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 137
+      },
+      "targets": [
+        {
+          "expr": "probe_success{instance=~\"postgres:5432|redis:6379|http://neo4j:7474|http://weaviate:8080/v1/.well-known/ready\"}",
+          "legendFormat": "{{instance}}",
+          "instant": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+
+    {
       "id": 57,
       "type": "row",
       "title": "User keys",
@@ -747,8 +1271,8 @@
     {
       "id": 58,
       "type": "volkovlabs-form-panel",
-      "title": "User keys — create / list / revoke (writes to Postgres)",
-      "description": "One access key per person — per-user rate limits, usage attribution, and individual revocation. The shared MCP token keeps working for agents/scripts.\n\nHOW TO CREATE A KEY\n1. Paste the admin panel token (ADMIN_PANEL_TOKEN) into 'Admin token'. It is held in browser memory only and never saved to this dashboard (Save Default is disabled).\n2. Enter 'User name' and 'User email' (who the key belongs to — used in alerts and digests).\n3. Click 'Create key'.\n4. Copy the token from 'Result' IMMEDIATELY — it is shown once and only its SHA-256 hash is stored, so it can never be retrieved again.\n\nLIST: click 'List keys' to see every key id, status (active/REVOKED), owner, prefix, and last-used time.\n\nREVOKE: type the numeric 'Key id' from the list, then click 'Revoke key id'. That person loses access instantly; everyone else's key keeps working.\n\nUSING A KEY: send it as 'Authorization: Bearer <key>' on MCP (:8002/mcp) or REST (:8000/api). Wrong admin token → 401 (brute-force locked after repeated failures); empty name or bad email → 422.",
+      "title": "User keys — create / list / expiry / rotate / revoke (writes to Postgres)",
+      "description": "One access key per person — per-user rate limits, usage attribution, and individual revocation. The shared MCP token keeps working for agents/scripts.\n\nHOW TO CREATE A KEY\n1. Paste the admin panel token (ADMIN_PANEL_TOKEN) into 'Admin token'. It is held in browser memory only and never saved to this dashboard (Save Default is disabled).\n2. Enter 'User name' and 'User email' (who the key belongs to — used in alerts and digests). Optionally set 'Scopes' (read,feedback,index — default read,feedback) and 'TTL days' (default 90, 0 = never expires).\n3. Click 'Create key'.\n4. Copy the token from 'Result' IMMEDIATELY — it is shown once and only its SHA-256 hash is stored, so it can never be retrieved again.\n\nLIST: click 'List keys' to see every key id, status (active/EXPIRED/REVOKED), owner, prefix, scopes, expiry, and last-used time.\n\nEXTEND: type 'Key id' and 'TTL days', click 'Set expiry (TTL days)' — the key then expires that many days from now (0 = never). Admins get a daily email listing keys expiring within 7 days.\n\nROTATE: type 'Key id', click 'Rotate key id' — a new token appears in 'Result' once and the old one stops working immediately (scopes and expiry are kept).\n\nREVOKE: type the numeric 'Key id' from the list, then click 'Revoke key id'. That person loses access instantly; everyone else's key keeps working.\n\nUSING A KEY: send it as 'Authorization: Bearer <key>' on MCP (:8002/mcp) or REST (:8000/api). A call outside the key's scopes → 403 (REST) / JSON-RPC error -32004 (MCP); an expired key → 401. Wrong admin token → 401 (brute-force locked after repeated failures); empty name or bad email → 422.",
       "gridPos": { "h": 16, "w": 24, "x": 0, "y": 115 },
       "options": {
         "sync": false,
@@ -769,22 +1293,34 @@
           },
           { "uid": "uk_user_name", "id": "user_name", "title": "User name", "type": "string", "labelWidth": 30, "width": null, "tooltip": "Who this key belongs to (used in alerts and usage attribution)", "section": "", "unit": "", "hidden": false, "value": "" },
           { "uid": "uk_user_email", "id": "user_email", "title": "User email", "type": "string", "labelWidth": 30, "width": null, "tooltip": "Contact for revocation and digests", "section": "", "unit": "", "hidden": false, "value": "" },
-          { "uid": "uk_key_id", "id": "key_id", "title": "Key id", "type": "number", "labelWidth": 30, "width": null, "tooltip": "Numeric id shown by List keys — used by Revoke", "section": "", "unit": "", "hidden": false, "min": 1, "value": null },
+          { "uid": "uk_scopes", "id": "scopes", "title": "Scopes", "type": "string", "labelWidth": 30, "width": null, "tooltip": "Comma list of read, feedback, index (default read,feedback). read = read-only MCP tools + GET REST; feedback = submit_* tools + POST /api/feedback/*; index = POST /api/index/* mutations", "section": "", "unit": "", "hidden": false, "value": "read,feedback" },
+          { "uid": "uk_ttl_days", "id": "ttl_days", "title": "TTL days", "type": "number", "labelWidth": 30, "width": null, "tooltip": "Key lifetime in days — used by Create, Set expiry and (optional) Rotate. Empty on Create = KEY_DEFAULT_TTL_DAYS (90); 0 = never expires", "section": "", "unit": "", "hidden": false, "min": 0, "value": 90 },
+          { "uid": "uk_key_id", "id": "key_id", "title": "Key id", "type": "number", "labelWidth": 30, "width": null, "tooltip": "Numeric id shown by List keys — used by Set expiry, Rotate and Revoke", "section": "", "unit": "", "hidden": false, "min": 1, "value": null },
           { "uid": "uk_result", "id": "result", "title": "Result", "type": "disabledTextarea", "labelWidth": 30, "width": null, "tooltip": "New tokens appear here once — copy them immediately", "section": "", "unit": "", "hidden": false, "rows": 6, "value": "" },
           {
             "uid": "uk_btn_create", "id": "btn_create", "title": "", "type": "button", "labelWidth": 10, "width": null, "tooltip": "", "section": "", "unit": "", "hidden": false,
-            "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); const name = String(v.user_name || '').trim(); const email = String(v.user_email || '').trim(); if (!key || !name || !email) { context.grafana.notifyError(['Create key', 'admin token, user name and user email are all required']); return; } return tryFetch('/api/admin/users?user_name=' + encodeURIComponent(name) + '&user_email=' + encodeURIComponent(email), { method: 'POST', headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['Create key', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } context.panel.patchFormValue({ result: 'id ' + body.id + '  prefix ' + body.token_prefix + '  ' + body.user_name + ' <' + body.user_email + '>  TOKEN ' + body.token + '  (store now, not retrievable later)' }); context.grafana.notifySuccess(['Create key', 'key created — copy the token from the Result box now']); }); }).catch(function (e) { context.grafana.notifyError(['Create key', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['Create key', String(err)]); }",
+            "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); const name = String(v.user_name || '').trim(); const email = String(v.user_email || '').trim(); const scopes = String(v.scopes || '').trim(); const ttlRaw = v.ttl_days; const ttl = (ttlRaw === null || ttlRaw === undefined || String(ttlRaw).trim() === '') ? null : parseInt(ttlRaw, 10); if (!key || !name || !email) { context.grafana.notifyError(['Create key', 'admin token, user name and user email are all required']); return; } if (ttl !== null && (isNaN(ttl) || ttl < 0)) { context.grafana.notifyError(['Create key', 'TTL days must be a number >= 0 (0 = never expires)']); return; } const fmt = function (x) { return x ? String(x).slice(0, 16).replace('T', ' ') + ' UTC' : 'never'; }; return tryFetch('/api/admin/users?user_name=' + encodeURIComponent(name) + '&user_email=' + encodeURIComponent(email) + (scopes ? '&scopes=' + encodeURIComponent(scopes) : '') + (ttl !== null ? '&ttl_days=' + ttl : ''), { method: 'POST', headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['Create key', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } context.panel.patchFormValue({ result: 'id ' + body.id + '  prefix ' + body.token_prefix + '  ' + body.user_name + ' <' + body.user_email + '>  scopes ' + (body.scopes || []).join(',') + '  expires ' + fmt(body.expires_at) + '\\nTOKEN ' + body.token + '\\n(store now, not retrievable later)' }); context.grafana.notifySuccess(['Create key', 'key created — copy the token from the Result box now']); }); }).catch(function (e) { context.grafana.notifyError(['Create key', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['Create key', String(err)]); }",
             "size": "md", "show": "form", "variant": "primary", "foregroundColor": "", "backgroundColor": "", "buttonLabel": "Create key"
           },
           {
             "uid": "uk_btn_list", "id": "btn_list", "title": "", "type": "button", "labelWidth": 10, "width": null, "tooltip": "", "section": "", "unit": "", "hidden": false,
-            "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); if (!key) { context.grafana.notifyError(['List keys', 'enter the admin panel token first']); return; } return tryFetch('/api/admin/users', { headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['List keys', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } const rows = body.users || []; context.panel.patchFormValue({ result: rows.length ? rows.map(function (u) { return '#' + u.id + ' ' + (u.active ? 'active' : 'REVOKED') + ' ' + u.user_name + ' <' + u.user_email + '> ' + u.token_prefix + ' created ' + u.created_at + (u.last_used_at ? ' last used ' + u.last_used_at : ''); }).join('\\n') : '(no keys yet)' }); context.grafana.notifySuccess(['List keys', rows.length + ' key(s)']); }); }).catch(function (e) { context.grafana.notifyError(['List keys', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['List keys', String(err)]); }",
+            "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); if (!key) { context.grafana.notifyError(['List keys', 'enter the admin panel token first']); return; } const fmt = function (x) { return x ? String(x).slice(0, 16).replace('T', ' ') + ' UTC' : 'never'; }; return tryFetch('/api/admin/users', { headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['List keys', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } const rows = body.users || []; context.panel.patchFormValue({ result: rows.length ? rows.map(function (u) { return '#' + u.id + ' ' + (!u.active ? 'REVOKED' : (u.expired ? 'EXPIRED' : 'active')) + ' ' + u.user_name + ' <' + u.user_email + '> ' + u.token_prefix + ' scopes ' + (u.scopes || []).join(',') + ' expires ' + fmt(u.expires_at) + ' created ' + u.created_at + (u.last_used_at ? ' last used ' + u.last_used_at : ' never used') + (u.rotated_at ? ' rotated ' + u.rotated_at : ''); }).join('\\n') : '(no keys yet)' }); context.grafana.notifySuccess(['List keys', rows.length + ' key(s)']); }); }).catch(function (e) { context.grafana.notifyError(['List keys', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['List keys', String(err)]); }",
             "size": "md", "show": "form", "variant": "secondary", "foregroundColor": "", "backgroundColor": "", "buttonLabel": "List keys"
           },
           {
             "uid": "uk_btn_revoke", "id": "btn_revoke", "title": "", "type": "button", "labelWidth": 10, "width": null, "tooltip": "", "section": "", "unit": "", "hidden": false,
             "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); const id = parseInt(v.key_id, 10); if (!key || !id) { context.grafana.notifyError(['Revoke', 'admin token and numeric key id are required']); return; } return tryFetch('/api/admin/users/' + id + '/revoke', { method: 'POST', headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['Revoke', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } context.panel.patchFormValue({ result: 'revoked key id ' + body.id }); context.grafana.notifySuccess(['Revoke', 'key ' + body.id + ' revoked']); }); }).catch(function (e) { context.grafana.notifyError(['Revoke', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['Revoke', String(err)]); }",
             "size": "md", "show": "form", "variant": "destructive", "foregroundColor": "", "backgroundColor": "", "buttonLabel": "Revoke key id"
+          },
+          {
+            "uid": "uk_btn_expiry", "id": "btn_expiry", "title": "", "type": "button", "labelWidth": 10, "width": null, "tooltip": "Set key id to expire TTL days from now (0 = never)", "section": "", "unit": "", "hidden": false,
+            "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); const id = parseInt(v.key_id, 10); const ttlRaw = v.ttl_days; const ttl = (ttlRaw === null || ttlRaw === undefined || String(ttlRaw).trim() === '') ? null : parseInt(ttlRaw, 10); if (!key || !id || ttl === null || isNaN(ttl) || ttl < 0) { context.grafana.notifyError(['Set expiry', 'admin token, numeric key id and TTL days (0 = never) are required']); return; } const fmt = function (x) { return x ? String(x).slice(0, 16).replace('T', ' ') + ' UTC' : 'never'; }; return tryFetch('/api/admin/users/' + id + '/expiry?days=' + ttl, { method: 'PUT', headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['Set expiry', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } context.panel.patchFormValue({ result: 'key id ' + body.id + ' now expires ' + fmt(body.expires_at) }); context.grafana.notifySuccess(['Set expiry', 'key ' + body.id + ' expiry updated']); }); }).catch(function (e) { context.grafana.notifyError(['Set expiry', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['Set expiry', String(err)]); }",
+            "size": "md", "show": "form", "variant": "secondary", "foregroundColor": "", "backgroundColor": "", "buttonLabel": "Set expiry (TTL days)"
+          },
+          {
+            "uid": "uk_btn_rotate", "id": "btn_rotate", "title": "", "type": "button", "labelWidth": 10, "width": null, "tooltip": "Issue a new secret for key id — the old one stops working immediately", "section": "", "unit": "", "hidden": false,
+            "customCode": "try { const bases = []; if (typeof window !== 'undefined' && window.location && window.location.hostname) { bases.push('http://' + window.location.hostname + ':8000'); }const tryFetch = function (path, opts) { let i = 0; const attempt = function () { if (i >= bases.length) { return Promise.reject(new Error('all API endpoints failed: ' + bases.join(' , '))); } return fetch(bases[i++] + path, opts).catch(attempt); }; return attempt(); }; const v = {}; ((context.panel && context.panel.elements) || []).forEach(function (e) { v[e.id] = e.value; }); const key = String(v.admin_key || '').trim(); const id = parseInt(v.key_id, 10); if (!key || !id) { context.grafana.notifyError(['Rotate', 'admin token and numeric key id are required']); return; } const fmt = function (x) { return x ? String(x).slice(0, 16).replace('T', ' ') + ' UTC' : 'never'; }; return tryFetch('/api/admin/users/' + id + '/rotate', { method: 'POST', headers: { Authorization: 'Bearer ' + key } }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (body) { if (!r.ok) { context.grafana.notifyError(['Rotate', 'HTTP ' + r.status + ': ' + (body.detail || 'failed')]); return; } context.panel.patchFormValue({ result: 'id ' + body.id + '  prefix ' + body.token_prefix + '  ' + body.user_name + ' <' + body.user_email + '>  scopes ' + (body.scopes || []).join(',') + '  expires ' + fmt(body.expires_at) + '\\nNEW TOKEN ' + body.token + '\\n(the old key stopped working — hand this one over now; not retrievable later)' }); context.grafana.notifySuccess(['Rotate', 'key ' + body.id + ' rotated — copy the new token from the Result box now']); }); }).catch(function (e) { context.grafana.notifyError(['Rotate', 'Cannot reach :8000 (network/CORS): ' + String(e)]); }); } catch (err) { context.grafana.notifyError(['Rotate', String(err)]); }",
+            "size": "md", "show": "form", "variant": "secondary", "foregroundColor": "", "backgroundColor": "", "buttonLabel": "Rotate key id"
           }
         ],
         "layout": { "variant": "single", "sections": [], "padding": 8, "orientation": "vertical", "sectionVariant": "default" },

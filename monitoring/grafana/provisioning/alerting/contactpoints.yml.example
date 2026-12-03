@@ -1,0 +1,44 @@
+# Email contact point + default notification policy for the codegraph alerts.
+# NOT loaded as-is (Grafana only reads *.yml/*.yaml/*.json here). To enable:
+#
+#   1. docker-compose.yml already passes these to grafana (off by default);
+#      set GF_SMTP_ENABLED=true in .env (reuses the backend SMTP_* account;
+#      GF_SMTP_HOST is host:port):
+#        GF_SMTP_ENABLED: "true"
+#        GF_SMTP_HOST: "${SMTP_HOST}:${SMTP_PORT:-587}"
+#        GF_SMTP_USER: "${SMTP_USER}"
+#        GF_SMTP_PASSWORD: "${SMTP_PASSWORD}"
+#        GF_SMTP_FROM_ADDRESS: "${SMTP_FROM}"
+#        GRAFANA_ALERT_EMAILS: "${GRAFANA_ALERT_EMAILS}"   # "a@x.com;b@y.com"
+#   2. set GRAFANA_ALERT_EMAILS in .env, copy this file to contactpoints.yml
+#      and restart grafana.
+#
+# Grafana interpolates $VAR / ${VAR} from its own environment when it loads
+# provisioning files. An unset GRAFANA_ALERT_EMAILS makes the contact point
+# invalid (no addresses) and provisioning fails — that is why this ships as
+# an .example rather than being active by default.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: codegraph-email
+    receivers:
+      - uid: codegraph-email
+        type: email
+        disableResolveMessage: false
+        settings:
+          addresses: ${GRAFANA_ALERT_EMAILS}
+          singleEmail: true
+
+policies:
+  - orgId: 1
+    receiver: codegraph-email
+    group_by: ["grafana_folder", "alertname"]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h
+    routes:
+      - receiver: codegraph-email
+        object_matchers:
+          - ["severity", "=", "critical"]
+        repeat_interval: 1h

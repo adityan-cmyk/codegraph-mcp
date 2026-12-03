@@ -279,6 +279,12 @@ def _maybe_prune() -> None:
         prune_embedding_cache()  # EMBED_CACHE_TTL_DAYS (default 30) since last use
     except Exception:
         logger.warning("Embedding cache prune failed", exc_info=True)
+    try:
+        from app.core.notifications import notify_expiring_keys
+
+        notify_expiring_keys(within_days=7)  # per-user keys expiring within a week
+    except Exception:
+        logger.warning("Expiring-key notification failed", exc_info=True)
 
 
 def _agent_loop():

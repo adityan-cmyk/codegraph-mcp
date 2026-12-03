@@ -118,6 +118,49 @@ INDEX_REBUILD_IN_PROGRESS = Gauge(
     "1 while a graph or semantic index build is running (maintenance — tool latency alerts are gated on this)",
 )
 
+# ---- ops gauges (alerting) — refreshed at scrape time by app.core.ops_gauges
+# from shared state (Postgres build_registry, /backups/status, the keyring),
+# so they are correct whichever process (API or external indexer) did the work.
+INDEX_COMMITS_BEHIND = Gauge(
+    "index_commits_behind",
+    "Commits repo HEAD is ahead of the active snapshot's indexed commit",
+)
+INDEX_LAST_BUILD_SUCCESS_TS = Gauge(
+    "index_last_build_success_timestamp_seconds",
+    "Completion time of the newest build that went active (build_registry)",
+)
+INDEX_BUILD_FAILURES_1H = Gauge(
+    "index_build_failures_1h",
+    "Builds marked failed in the last hour (build_registry; includes eval-gate refusals)",
+)
+INDEX_EVAL_GATE_REFUSALS_24H = Gauge(
+    "index_eval_gate_refusals_24h",
+    "Full builds the golden-eval gate refused to promote in the last 24h",
+)
+BACKUP_LAST_SUCCESS_TS = Gauge(
+    "backup_last_success_timestamp_seconds",
+    "Last successful backup (local = dump + restore test passed; offsite = upload verified)",
+    ["kind"],
+)
+BACKUP_LAST_ATTEMPT_OK = Gauge(
+    "backup_last_attempt_ok",
+    "1 if the most recent backup attempt of this kind succeeded, else 0",
+    ["kind"],
+)
+ENCRYPTION_ACTIVE_KEY_INFO = Gauge(
+    "encryption_active_key_info",
+    "1 per active key id (kind=data|blind); absent when encryption is passthrough",
+    ["kind", "key_id"],
+)
+ENCRYPTION_ACTIVE_KEY_CREATED_TS = Gauge(
+    "encryption_active_key_created_timestamp_seconds",
+    "\"created\" date of the active data-encryption key (absent if unknown)",
+)
+ENCRYPTION_KEY_MAX_AGE_DAYS = Gauge(
+    "encryption_key_max_age_days",
+    "ENCRYPTION_KEY_MAX_AGE_DAYS (0 = no limit)",
+)
+
 
 def exposition() -> tuple[bytes, str]:
     """Return (body, content_type) for the /api/metrics endpoint."""

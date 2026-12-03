@@ -336,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     out = run_rotation(batch=args.batch, dry_run=args.dry_run, report_only=args.report)
+    if not args.report and not args.dry_run:
+        from app.core import audit
+        audit.record("encryption.rotate_keys", "", {"failed": out.get("failed", 0)}, actor="cli")
     print(f"active encryption key: {out['active_key']}  active blind key: {out['active_blind_key']}  "
           f"active key age: {out['active_key_age_days']}d")
     if not args.report:

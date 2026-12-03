@@ -33,7 +33,9 @@ def _preflight() -> int | None:
     if settings.index_metadata_backend != "postgres":
         logger.error("Refusing to start: INDEX_METADATA_BACKEND must be postgres (shared job queue + pointer).")
         return 2
-    if settings.environment != "local" and not settings.api_auth_token:
+    from app.core.scopes import api_shared_tokens
+
+    if settings.environment != "local" and not api_shared_tokens():
         logger.warning("API_AUTH_TOKEN is unset — the API that enqueues jobs accepts unauthenticated requests")
     # Encryption at rest: same fail-closed boot check as the API lifespan —
     # the indexer writes encrypted chunk content and feedback rows.

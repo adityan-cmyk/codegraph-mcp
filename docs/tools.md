@@ -111,6 +111,7 @@ Get the immediate impact radius of a symbol — who calls it, what it calls, wha
 - Returns: `upstream` (callers), `downstream` (callees), `used_by` (type users), `uses` (type refs).
 - Includes `risk_score` (low/medium/high/critical) and `risk_factors` with formula, thresholds, and human-readable reasons.
 - Includes `used_by_modes` and `uses_modes` — per-edge usage mode classification (pattern_match, construction, field_declaration, trait_impl, type_param, import, type_reference).
+- Includes `upstream_modes` / `downstream_modes` — usage modes on CALLS edges that carry them (cross-language HTTP links: `["http_route", "route:GET /x"]`); plain calls are absent. `usage_modes_filter` narrows these maps and reports `upstream_matches` / `downstream_matches` without removing callers from `upstream`.
 - Includes `usage_mode_summary` — aggregate counts per mode.
 - Optional `usage_modes_filter` to return only matching edges:
 ```json

@@ -90,7 +90,7 @@ docker compose up -d
 - API health: `http://localhost:8000/health`
 - MCP endpoint: `http://<host-ip>:8002/mcp`
 - MCP tool directory: `http://<host-ip>:8002/` (GET)
-- Per-user keys: Grafana → **Overview** dashboard → **User keys** form (needs the admin panel token; keys are stored hashed)
+- Per-user keys: Grafana → **Overview** dashboard → **User keys** form (needs the admin panel token; keys are stored hashed) — scopes (`read`/`feedback`/`index`), expiry (default 90 days), rotation; admin actions land in a hash-chained audit log (`GET /api/admin/audit/verify`), see [docs/operations.md](docs/operations.md#access-keys-token-rotation--audit-log)
 
 ---
 

@@ -32,6 +32,8 @@ def enqueue_index_job(kind: str, args: dict | None = None, *, requested_by: str 
     indexer is alive — a queue nobody consumes must be visible, not silent."""
     store = store or _store()
     job = store.enqueue_job(kind, args or {}, requested_by=requested_by)
+    from app.core import audit
+    audit.record("index_job.enqueue", f"job:{job.id}", {"kind": kind, "args": args or {}, "requested_by": requested_by, "deduplicated": job.deduplicated})
     alive = indexer_alive(store)
     if alive is False:
         logger.error("Index job %s (%s) queued but NO live indexer heartbeat — is the indexer service running?",
@@ -111,6 +113,14 @@ def run_job(job: IndexJob) -> dict:
     raise ValueError(f"unknown job kind {job.kind!r}")
 
 
+def _audit_job(worker: str, job: IndexJob, status: str, error: str | None = None) -> None:
+    """index rebuild / replay / rollback / rotate_keys outcomes (indexer process)."""
+    from app.core import audit
+
+    details = {"kind": job.kind, "status": status, **({"error": error} if error else {})}
+    audit.record(f"index_job.{job.kind}", f"job:{job.id}", details, actor=f"indexer:{worker}")
+
+
 def process_one(worker: str, store=None, runner: Callable[[IndexJob], dict] = run_job) -> IndexJob | None:
     """Claim and run at most one job. Returns the claimed job (or None)."""
     store = store or _store()
@@ -124,7 +134,9 @@ def process_one(worker: str, store=None, runner: Callable[[IndexJob], dict] = ru
     except Exception as exc:
         logger.exception("Index job %s (%s) FAILED", job.id, job.kind)
         store.fail_job(job.id, f"{type(exc).__name__}: {exc}")
+        _audit_job(worker, job, "failed", f"{type(exc).__name__}: {exc}"[:500])
         return job
     store.complete_job(job.id, result)
+    _audit_job(worker, job, "done")
     logger.info("Index job %s (%s) done in %.0fs", job.id, job.kind, time.monotonic() - started)
     return job

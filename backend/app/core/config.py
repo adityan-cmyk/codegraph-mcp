@@ -142,9 +142,18 @@ class Settings(BaseSettings):
     # Auth
     api_auth_token: str | None = None
     mcp_auth_token: str | None = None
+    # Zero-downtime rotation: comma lists accepted alongside the singular
+    # vars (plain str so pydantic-settings does not JSON-decode them).
+    api_auth_tokens: str | None = None
+    mcp_auth_tokens: str | None = None
     admin_panel_token: str | None = None
     # Per-user key store: "memory" (tests/local) or "postgres" (real deploys).
     client_tokens_backend: str = "memory"
+    # Default lifetime of a new per-user key (admin may override; 0 = never).
+    key_default_ttl_days: int = 90
+    # Tamper-evident audit log: "postgres" | "memory"; empty = postgres when
+    # INDEX_METADATA_BACKEND=postgres, else memory.
+    audit_log_backend: str = ""
     reranker_enabled: bool = False
     reranker_url: str = "http://reranker:8001"
     # SCIP refinement: replace regex edges with rust-analyzer-resolved ones
@@ -170,6 +179,11 @@ class Settings(BaseSettings):
     codegraph_http_links: str = "auto"
     # Comma list of path prefixes a proxy strips before the backend (/api).
     codegraph_http_base_prefixes: str = ""
+    # analyze_pr_diff PR overlay bounds (app/rag/overlay.py). Non-positive
+    # values fall back to these defaults.
+    codegraph_pr_overlay_max_files: int = 50
+    codegraph_pr_overlay_max_file_bytes: int = 1_000_000
+    codegraph_pr_overlay_max_total_bytes: int = 8_000_000
 
     # SMTP notifications
     smtp_host: str | None = None

@@ -56,13 +56,20 @@ class FullIndexTest(IntegrationTestCase):
 
         edges = graph_edges(gen)
         self.assertIn(("billing::create_invoice", "calls", "billing::save_invoice", ()), edges)
-        # every graph edge is a snapshot edge; USES edges keep their usage modes
+        # every graph edge is a snapshot edge; USES and CALLS edges keep their usage modes
         snap_edges = {(e.source_symbol_id, e.relation, e.target_symbol_id): e for e in snapshot.graph_edges}
         for source, relation, target, modes in edges:
             self.assertIn((source, relation, target), snap_edges)
             if relation == "uses":
                 expected = tuple(sorted(snap_edges[(source, relation, target)].usage_modes or ["reference"]))
                 self.assertEqual(modes, expected, f"usage modes of {source} -> {target}")
+            else:
+                expected = tuple(sorted(snap_edges[(source, relation, target)].usage_modes or ()))
+                self.assertEqual(modes, expected, f"call usage modes of {source} -> {target}")
+
+        # the pointer names the promoted snapshot, which is the active one
+        self.assertIsNotNone(pointer.snapshot_id)
+        self.assertEqual(index_metadata_store.get_active_snapshot_id(), pointer.snapshot_id)
 
         # Weaviate: every chunk embedded into the serving collection
         collection = pointer.weaviate_collection
@@ -74,6 +81,8 @@ class FullIndexTest(IntegrationTestCase):
         active = build_row(pointer.build_id)
         self.assertEqual(active.get("status"), "active")
         self.assertEqual(active.get("neo4j_gen"), gen)
+        # the registry records the collection the build produced, not the one serving at build start
+        self.assertEqual(active.get("weaviate_collection"), collection)
         return gen, {"objects": objects, "symbols": symbols, "snapshot": snapshot}
 
     def test_full_index_rust_fixture(self) -> None:
@@ -182,6 +191,14 @@ class RollbackTest(IntegrationTestCase):
         self.assertGreater(pointer.version, pointer2.version)
         self.assertEqual(build_row(build1["build_id"])["status"], "active")
         self.assertEqual(build_row(build2["build_id"])["status"], "rolled_back")
+        # the snapshot follows: v1 is active again, the pointer names it
+        self.assertNotEqual(pointer1.snapshot_id, pointer2.snapshot_id)
+        self.assertEqual(result["restored_snapshot_id"], pointer1.snapshot_id)
+        self.assertEqual(pointer.snapshot_id, pointer1.snapshot_id)
+        self.assertEqual(index_metadata_store.get_active_snapshot_id(), pointer1.snapshot_id)
+        restored = {c.symbol_id for c in index_metadata_store.load_snapshot().chunks}
+        self.assertIn("billing::legacy_total", restored)
+        self.assertNotIn("billing::refund_invoice", restored)
 
 
 class FailedBuildTest(IntegrationTestCase):
@@ -229,6 +246,14 @@ class FailedBuildTest(IntegrationTestCase):
         self.assertEqual(semantic_index.get_active_collection_name(), pointer1.weaviate_collection)
         self.assertEqual(weaviate_collections(), {pointer1.weaviate_collection})
         self.assertTrue(semantic_index.has_symbol("billing::legacy_total"))
+        # snapshot: the failed tree was staged as a candidate and discarded —
+        # the active snapshot (what replay rebuilds) is still v1
+        self.assertEqual(pointer.snapshot_id, pointer1.snapshot_id)
+        self.assertEqual(index_metadata_store.get_active_snapshot_id(), pointer1.snapshot_id)
+        self.assertEqual(pg_rows("SELECT snapshot_id FROM index_snapshots WHERE state = 'candidate'"), [])
+        replayed_from = {c.symbol_id for c in index_metadata_store.load_snapshot().chunks}
+        self.assertIn("billing::legacy_total", replayed_from)
+        self.assertNotIn("billing::refund_invoice", replayed_from)
 
 
 class SnapshotRoundTripTest(IntegrationTestCase):
@@ -242,6 +267,7 @@ class SnapshotRoundTripTest(IntegrationTestCase):
             chunk("shapes::render", "fn", 3),
             chunk("shapes::Shape", "enum", 5),
             chunk("shapes::Canvas", "struct", 7),
+            chunk("shapes::fetch_render", "fn", 9),
         ]
         edges = [
             GraphEdge(source_symbol_id="shapes::draw", target_symbol_id="shapes::render", relation="calls"),
@@ -251,6 +277,9 @@ class SnapshotRoundTripTest(IntegrationTestCase):
                       usage_modes=["field_declaration"]),
             GraphEdge(source_symbol_id="shapes::render", target_symbol_id="shapes::Canvas", relation="uses",
                       usage_modes=[]),
+            # cross-language HTTP link: a CALLS edge that carries usage modes
+            GraphEdge(source_symbol_id="shapes::fetch_render", target_symbol_id="shapes::render", relation="calls",
+                      usage_modes=["http_route", "route:GET /render"]),
         ]
         index_metadata_store.replace_snapshot(IndexSnapshot(
             repository_path="/itest/shapes", files_indexed=1, chunks=chunks, graph_edges=edges,
@@ -273,4 +302,9 @@ class SnapshotRoundTripTest(IntegrationTestCase):
         self.assertIn(("shapes::draw", "uses", "shapes::Canvas", ("field_declaration",)), live)
         # an edge stored without modes is served as "reference"
         self.assertIn(("shapes::render", "uses", "shapes::Canvas", ("reference",)), live)
+        # CALLS usage modes survive into Neo4j and the blast radius
+        self.assertIn(("shapes::fetch_render", "calls", "shapes::render", ("http_route", "route:GET /render")), live)
+        radius = graph_index.get_blast_radius("shapes::render")
+        self.assertEqual(radius.upstream_modes.get("shapes::fetch_render"), ["http_route", "route:GET /render"])
+        self.assertNotIn("shapes::draw", radius.upstream_modes, "a plain call carries no modes")
         self.assertEqual(index_control_store.read_pointer().neo4j_gen, gen)

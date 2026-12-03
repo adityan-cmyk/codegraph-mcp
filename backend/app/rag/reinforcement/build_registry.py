@@ -143,15 +143,23 @@ def complete_build(
     graph_edges: int = 0,
     pointer=None,
     metadata: dict | None = None,
+    activate_snapshot_id: str | None = None,
 ) -> None:
     """Mark a build as completed and active.
 
     `pointer` (an ActiveBuildPointer) is written to the active_build table in
     the SAME transaction — the registry's active row and the serving pointer
-    can never disagree. `metadata` is merged into the row's metadata."""
+    can never disagree. `activate_snapshot_id` promotes the build's staged
+    candidate snapshot in that same transaction (index_snapshots lives in
+    the same database). `metadata` is merged into the row's metadata."""
     _ensure_schema()
     with _connect() as conn:
         with conn.cursor() as cur:
+            if activate_snapshot_id:
+                from app.core.repositories.postgres_index_metadata_repository import activate_snapshot_in
+
+                if not activate_snapshot_in(cur, activate_snapshot_id):
+                    raise RuntimeError(f"candidate snapshot {activate_snapshot_id} does not exist")
             if metadata:
                 cur.execute(
                     "UPDATE build_registry SET metadata = metadata || %s::jsonb WHERE build_id = %s",
@@ -183,6 +191,21 @@ def complete_build(
             )
         conn.commit()
     logger.info("Build %s completed and marked active", build_id)
+
+
+def set_weaviate_collection(build_id: str, collection: str) -> None:
+    """Record the build's CANDIDATE collection once the shadow name is known
+    (register_build runs before the shadow exists and records the collection
+    serving at build start)."""
+    _ensure_schema()
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE build_registry SET weaviate_collection = %s WHERE build_id = %s",
+                (collection, build_id),
+            )
+        conn.commit()
+    logger.info("Build %s weaviate_collection -> %s", build_id, collection)
 
 
 def fail_build(build_id: str, reason: str) -> None:
