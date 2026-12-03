@@ -10,12 +10,13 @@ Connection: `POST http://<host-ip>:8002/mcp` (MCP JSON-RPC, bearer token),
 `GET http://<host-ip>:8002/` for the machine-readable directory.
 
 <!-- BEGIN GENERATED TOOL TABLE -->
-Tool schema version: `1.3.0` — 29 tools (27 read-only, 2 feedback-writing).
+Tool schema version: `1.4.0` — 31 tools (29 read-only, 2 feedback-writing).
 
 | Tool | Mode | Description |
 |---|---|---|
 | `analyze_pr_diff` | read-only | Analyze a git diff and return changed symbols with blast radius in one call. This is a chained tool that: (1) parses the diff for function/struct/trait names, (2) resolves them against the graph, (3) gets blast radius for each resolved symbol, (4) returns a combined impact report. PR mode (default) classifies every symbol as removed/added/renamed/modified: removed and renamed symbols are resolved against the master index (renames report old_symbol_id + renamed_to so you query callers of the OLD name), added symbols are listed as 'not in index'. Use this instead of calling search_symbols + get_blast_radius separately. Provide the full git diff text. |
 | `batch_blast_radius` | read-only | Get blast radius for multiple symbols in a single call. Use this when a PR changes several symbols and you need the combined impact. Provide a list of symbol_ids (e.g. ['crates::billing::transfer', 'crates::billing::validate']). Optional: summary_only=true returns counts + risk per symbol WITHOUT the full neighbor lists (use when you only need sizes — full lists for 15+ symbols are huge); resolve_names=true accepts partial names and resolves each via search first (saves a separate search_symbols call per name). |
+| `blast_radius` | read-only | Consolidated blast radius — callers, callees, type-references, used types and risk score for one symbol or many; each form returns exactly what its dedicated tool returns. Pass symbol_id for one symbol (same as get_blast_radius: supports usage_modes_filter, summary_only, exclude_shared_state_types), add detailed=true for per-edge confidence scores and usage modes (same as get_blast_radius_detailed), or pass symbol_ids (list) for several changed symbols at once with a shared-dependency summary (same as batch_blast_radius: supports summary_only and resolve_names for partial names). Provide exactly one of symbol_id / symbol_ids. Read-only, safe to call anytime. |
 | `diff_modules` | read-only | Diff the symbol sets of two modules — finds drift between counterparts (e.g. a sync report generator vs its async version, a handler and its mirror). Returns symbols present in A but missing from B and vice versa, matched by short name. Use this to catch sync/async implementations that have drifted apart (fields or functions added to one but not the other). Provide module prefixes, e.g. 'dashboard::product::mis_report' and 'dashboard::product::generators'. |
 | `find_cycles` | read-only | Find dependency cycles between modules — strongly connected components in the module-level call/type graph. Circular dependencies make changes ripple unpredictably and block clean testing; use this to find refactoring targets. Read-only, safe to call anytime. |
 | `find_dead_code` | read-only | Find symbols with zero inbound callers or type-references in the index — cleanup candidates and a parser-accuracy check (false positives usually point to missed edges from dynamic dispatch, macros, or trait objects). Excludes test files, pseudo-symbols, and main/entry functions. Optional: module_prefix to scope, limit (default 50). |
@@ -36,6 +37,7 @@ Tool schema version: `1.3.0` — 29 tools (27 read-only, 2 feedback-writing).
 | `make_decision` | read-only | Get fast, typed judgments from a local decision model (Jev-style System One). Sends your state text plus named questions and gets back a choice, a score, or a calibrated yes/no probability (noul) for each — NOT chat. Takes 10-35 seconds per call (local CPU model), so use it for decisions worth waiting on: PR risk assessment, triage routing, content gating — not for anything per-message. Provide 'state' (the text/JSON to judge, max 2000 chars). All questions are answered in ONE model pass (~10-60s total, not per question) — set client timeouts to at least 120s and 'questions': an object of up to 8 named questions, each {type: 'noul'|'score'|'choice', instructions: string, criteria: for choice — an object of allowed values; for score — an array of labels low to high}. Example: {"state": "PR changes 446 files in account closure", "questions": {"risk": {"type": "score", "instructions": "How risky?", "criteria": ["low", "medium", "high"]}, "needs_review": {"type": "noul", "instructions": "Needs senior review?"}}} |
 | `recent_changes_near` | read-only | Commits from the last N days touching a symbol — directly (same file) or through its blast radius (files of 1-hop callers/callees/type-referencers). Use this before changing a symbol to see recent activity and who else has been working nearby. Provide the full symbol_id. Default window: 14 days. Read-only, safe to call anytime. |
 | `resolve_stacktrace` | read-only | Map crash stacktraces or file:line log entries to graph symbols. Provide raw stacktrace text — every frame found is resolved to the innermost enclosing symbol with its location. Formats: Rust panic backtraces ('path/to/file.rs:LINE'); when the language is indexed (CODEGRAPH_LANGUAGES), Python tracebacks ('File "x.py", line N, in f'), Java ('at com.x.Foo.bar(Foo.java:42)'), and JS/TS ('at fn (src/x.ts:10:5)'). Use this during incidents to go from a crash to the code neighborhood in one call. Optional: include_neighborhood=true adds a compact blast-radius summary per frame. |
+| `search` | read-only | Consolidated symbol search — one tool, four modes; each mode returns exactly what its dedicated tool returns. mode='name' (default): partial-name match, same as search_symbols — USE FIRST when you don't know the exact symbol_id. mode='batch': resolve many names in one call via 'queries' (list), same as search_symbols_batch. mode='fuzzy': file paths, short names, multi-term and typo-tolerant matching when 'name' returns 0, same as search_symbols_enhanced. mode='semantic': find code by meaning with hybrid BM25+vector search, same as semantic_search. 'limit' defaults to the dedicated tool's default (name/fuzzy 20, batch 5, semantic 10). Read-only, safe to call anytime. |
 | `search_symbols` | read-only | Search for symbols in the graph by partial name match. Use this FIRST when you don't know the exact symbol_id — it returns matching symbol IDs that you can then pass to get_blast_radius or traverse_graph. Provide a partial name (e.g. 'CatalogClient', 'process_review', 'sync_catalog'). |
 | `search_symbols_batch` | read-only | Resolve many partial names in ONE call — same per-name results as search_symbols, but one round trip instead of N. Use this whenever you have a list of names (imports from a diff, field names, call targets). Provide queries: list of partial names (e.g. ['lookup_txn', 'check_if_txn', 'find_by_ref_id']). Optional: limit per query (default 5, max 20). |
 | `search_symbols_enhanced` | read-only | Enhanced symbol search with file path matching and fuzzy name resolution. Use this when search_symbols returns 0 matches — it searches file paths, short names, and partial matches. Provide a partial name or file path (e.g. 'deactivate_account', 'activity_report.rs', 'account_controller'). |
@@ -56,6 +58,32 @@ Tool schema version: `1.3.0` — 29 tools (27 read-only, 2 feedback-writing).
 
 
 ### Tool Usage Guide
+
+#### Consolidated tools: `search` and `blast_radius` (schema 1.4.0)
+Two entry points cover the search and blast-radius families; the per-mode
+tools stay registered under their original names as **aliases** (same
+handlers, same output — contract-tested), so existing clients keep working.
+
+| Consolidated call | Equivalent alias |
+|---|---|
+| `search {"query": "CatalogClient"}` (mode `name`, default) | `search_symbols` |
+| `search {"mode": "batch", "queries": ["A", "B"]}` | `search_symbols_batch` |
+| `search {"mode": "fuzzy", "query": "activity_report"}` | `search_symbols_enhanced` |
+| `search {"mode": "semantic", "query": "payment validation"}` | `semantic_search` |
+| `blast_radius {"symbol_id": "..."}` (+ `summary_only`, `usage_modes_filter`) | `get_blast_radius` |
+| `blast_radius {"symbol_id": "...", "detailed": true}` | `get_blast_radius_detailed` |
+| `blast_radius {"symbol_ids": ["...", "..."]}` (+ `summary_only`, `resolve_names`) | `batch_blast_radius` |
+
+#### MCP 2025-06-18 surface
+- `tools/list` entries carry `title`, `annotations` (`readOnlyHint: true`,
+  `idempotentHint: true`, `openWorldHint: false` for every read tool; the two
+  `submit_*` feedback tools are `readOnlyHint: false`, `destructiveHint: false`)
+  and an `inputSchema` closed to undeclared arguments.
+- `get_blast_radius`, `search_symbols`, `semantic_search` and `get_index_meta`
+  declare an `outputSchema` and return `structuredContent` (the same object as
+  the JSON text block, which is unchanged).
+- `tools/call` with an undeclared or missing-required argument is a JSON-RPC
+  `-32602 Invalid params` error naming the accepted arguments.
 
 #### `search_symbols`
 Search the dependency graph by partial symbol name. Returns matching symbol IDs.

@@ -26,36 +26,34 @@ from starlette.routing import Route
 
 from app.core.client_ip import client_ip as _shared_client_ip, is_trusted_proxy as _shared_is_trusted_proxy
 from app.core.rate_limit import BodySizeLimitMiddleware
-from app.mcp.tools.graph_read_tools import (
-    get_tests_for_symbol,
-    recent_changes_near,
-    find_hotspots,
-    find_cycles,
-    get_crate_graph,
+from app.mcp.tool_contract import OUTPUT_SCHEMAS, TOOL_TITLES, tool_annotations, validate_arguments
+from app.mcp.tools.blast_radius import (
+    batch_blast_radius,
+    blast_radius,
+    find_dependency_path,
     get_blast_radius,
+    get_blast_radius_detailed,
     traverse_graph,
-    get_graph_stats,
+)
+from app.mcp.tools.content import find_field_access, find_string_producers, get_symbol_content, get_symbols_in_file
+from app.mcp.tools.decision import make_decision
+from app.mcp.tools.feedback import get_reinforcement_stats, submit_ai_feedback, submit_search_feedback
+from app.mcp.tools.meta import get_crate_graph, get_graph_stats, get_index_meta
+from app.mcp.tools.pr import analyze_pr_diff, recent_changes_near, resolve_stacktrace
+from app.mcp.tools.quality import (
+    diff_modules,
+    find_cycles,
+    find_dead_code,
+    find_hotspots,
+    find_warnings_in_blast_radius,
+    get_tests_for_symbol,
+)
+from app.mcp.tools.search import (
+    search,
     search_symbols,
     search_symbols_batch,
-    find_field_access,
-    find_string_producers,
-    batch_blast_radius,
-    get_symbol_content,
-    semantic_search,
-    find_dependency_path,
-    submit_search_feedback,
-    get_reinforcement_stats,
-    submit_ai_feedback,
     search_symbols_enhanced,
-    analyze_pr_diff,
-    get_blast_radius_detailed,
-    get_index_meta,
-    get_symbols_in_file,
-    find_warnings_in_blast_radius,
-    resolve_stacktrace,
-    find_dead_code,
-    diff_modules,
-    make_decision,
+    semantic_search,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,14 +65,20 @@ _SERVER_INFO = {
 
 _INSTRUCTIONS = "Read-only code graph: blast-radius, traversal, semantic search, feedback."
 
-_PROTOCOL_VERSION = "2024-11-05"
+# newest first: the fallback when a client asks for a version we don't speak
+_PROTOCOL_VERSION = "2025-06-18"
+_SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 
 _CAPABILITIES = {"tools": {"listChanged": True}, "prompts": {"listChanged": False}}
 
 # Bump on ANY breaking response-shape change (field removed/renamed, type
 # changed). Additive changes bump the minor. Agents can pin against this.
 # 1.3.0: get_crate_graph.language, new warning kinds, multi-language stacktraces
-TOOL_SCHEMA_VERSION = "1.3.0"
+# 1.4.0: consolidated `search` + `blast_radius` tools (old names kept as
+#        aliases), tools/list title/annotations/outputSchema, structuredContent
+#        for tools with an outputSchema, -32602 on unknown/missing arguments,
+#        traverse_graph advertises exclude_shared_state_types
+TOOL_SCHEMA_VERSION = "1.4.0"
 
 _PR_REVIEW_PROMPT = """You are reviewing a pull request against the indexed codebase (Rust by default; Python, Java, and TypeScript/React when enabled via CODEGRAPH_LANGUAGES) using the oncall-graph MCP tools. Work through this sequence and report findings with file:line references:
 
@@ -114,6 +118,83 @@ _PROMPTS: dict[str, Any] = {
 }
 
 _TOOLS: dict[str, Any] = {
+    # Consolidated entry points. They dispatch to the per-mode tools below,
+    # which stay registered under their original names as aliases.
+    "search": {
+        "handler": search,
+        "description": inspect.getdoc(search) or "",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Name fragment (name/fuzzy), natural-language description (semantic), or a single name (batch)",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["name", "batch", "fuzzy", "semantic"],
+                    "description": "name = search_symbols, batch = search_symbols_batch, fuzzy = search_symbols_enhanced, semantic = semantic_search",
+                    "default": "name",
+                },
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "mode='batch' only: the name fragments to resolve in one call",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results (per name in batch mode). Defaults to the mode's dedicated tool default: name/fuzzy 20, batch 5, semantic 10",
+                    "minimum": 1,
+                },
+            },
+            "required": [],
+        },
+    },
+    "blast_radius": {
+        "handler": blast_radius,
+        "description": inspect.getdoc(blast_radius) or "",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "symbol_id": {
+                    "type": "string",
+                    "description": "One full symbol path, e.g. 'crates::catalog::client::CatalogClient' (exclusive with symbol_ids)",
+                },
+                "symbol_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Several symbol paths at once — batch mode with a shared-dependency summary (exclusive with symbol_id)",
+                },
+                "detailed": {
+                    "type": "boolean",
+                    "description": "Single symbol only: per-edge confidence scores and usage modes (get_blast_radius_detailed)",
+                    "default": False,
+                },
+                "summary_only": {
+                    "type": "boolean",
+                    "description": "Counts grouped by module + risk score without full symbol lists",
+                    "default": False,
+                },
+                "usage_modes_filter": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["pattern_match", "construction", "field_declaration", "trait_impl", "type_param", "import", "type_reference"]},
+                    "description": "Single symbol only: keep only used_by/uses edges with these usage modes, e.g. ['pattern_match', 'construction']",
+                    "default": [],
+                },
+                "exclude_shared_state_types": {
+                    "type": "boolean",
+                    "description": "Single symbol only: filter god-types (GlobalState-like, >50 type-references) from the type expansion",
+                    "default": True,
+                },
+                "resolve_names": {
+                    "type": "boolean",
+                    "description": "symbol_ids only: resolve partial names (e.g. 'CatalogClient') to full symbol_ids first",
+                    "default": False,
+                },
+            },
+            "required": [],
+        },
+    },
     "get_blast_radius": {
         "handler": get_blast_radius,
         "description": inspect.getdoc(get_blast_radius) or "",
@@ -165,6 +246,11 @@ _TOOLS: dict[str, Any] = {
                     "type": "boolean",
                     "description": "Return only counts per hop, not full neighborhood data. Use when you only need blast radius size.",
                     "default": False,
+                },
+                "exclude_shared_state_types": {
+                    "type": "boolean",
+                    "description": "Filter god-types (GlobalState-like types with >50 type-references) from the expansion. Default true — set false to include them.",
+                    "default": True,
                 },
             },
             "required": ["symbol_id"],
@@ -723,6 +809,27 @@ _TOOLS: dict[str, Any] = {
     },
 }
 
+def _build_tools_list() -> list[dict]:
+    """tools/list payload (MCP 2025-06-18 Tool shape), built once at import:
+    title + annotations for every tool, outputSchema where declared, and the
+    inputSchema closed to undeclared arguments (tools/call enforces it)."""
+    tools = []
+    for name, spec in _TOOLS.items():
+        entry: dict[str, Any] = {
+            "name": name,
+            "title": TOOL_TITLES.get(name, name),
+            "description": spec["description"],
+            "inputSchema": {**spec["schema"], "additionalProperties": False},
+            "annotations": tool_annotations(name),
+        }
+        if name in OUTPUT_SCHEMAS:
+            entry["outputSchema"] = OUTPUT_SCHEMAS[name]
+        tools.append(entry)
+    return tools
+
+
+_TOOLS_LIST = _build_tools_list()
+
 # Human-facing tool directory (GET / on port 8002). Hand-written here: the
 # short description and response_shape per tool. Generated from _TOOLS at
 # import (see _build_directory_tools): the tool list itself, the argument
@@ -1237,34 +1344,34 @@ async def _handle_mcp(request: Request) -> Response:
             return _jsonrpc_response(req_id, result)
         return _jsonrpc_response_plain(req_id, result)
 
+    def _error(req_id: Any, code: int, message: str) -> Response:
+        # same transport negotiation as results — a plain-JSON client used to
+        # get an SSE-framed error body it could not parse
+        if wants_sse:
+            return _jsonrpc_error(req_id, code, message)
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
     if method == "initialize":
         params = body.get("params", {})
         client_pv = params.get("protocolVersion", "")
-        supported_versions = {"2024-11-05", "2025-03-26", "2025-06-18"}
-        negotiated_pv = client_pv if client_pv in supported_versions else _PROTOCOL_VERSION
+        negotiated_pv = client_pv if client_pv in _SUPPORTED_PROTOCOL_VERSIONS else _PROTOCOL_VERSION
 
         result = {
             "protocolVersion": negotiated_pv,
             "capabilities": _CAPABILITIES,
             "serverInfo": _SERVER_INFO,
+            "instructions": _INSTRUCTIONS,
         }
         return _respond(req_id, result)
     if method == "tools/list":
-        tools = []
-        for name, spec in _TOOLS.items():
-            tools.append({
-                "name": name,
-                "description": spec["description"],
-                "inputSchema": spec["schema"],
-            })
-        return _respond(req_id, {"tools": tools, "schemaVersion": TOOL_SCHEMA_VERSION})
+        return _respond(req_id, {"tools": _TOOLS_LIST, "schemaVersion": TOOL_SCHEMA_VERSION})
 
     if method == "tools/call":
         params = body.get("params", {})
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
-            return _jsonrpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+            return _error(req_id, -32602, "Invalid params: 'arguments' must be an object")
 
         if tool_name not in _TOOLS:
             return _respond(req_id, {
@@ -1273,6 +1380,9 @@ async def _handle_mcp(request: Request) -> Response:
             })
 
         handler = _TOOLS[tool_name]["handler"]
+        arguments, invalid = validate_arguments(_TOOLS[tool_name]["schema"], arguments, handler)
+        if invalid:
+            return _error(req_id, -32602, f"{invalid} (tool: {tool_name})")
         import time as _t
 
         from app.core.request_context import request_identity
@@ -1286,17 +1396,23 @@ async def _handle_mcp(request: Request) -> Response:
 
         _start = _t.monotonic()
         try:
-            if asyncio.iscoroutinefunction(handler):
+            if inspect.iscoroutinefunction(handler):
                 result = await handler(**arguments)
             else:
                 result = await asyncio.to_thread(handler, **arguments)
             MCP_TOOL_LATENCY_MS.labels(tool=tool_name).observe((_t.monotonic() - _start) * 1000)
             MCP_TOOL_CALLS.labels(tool=tool_name, status="ok").inc()
             await asyncio.to_thread(_track_tool_usage, tool_name, arguments, getattr(request.state, "user", None))
-            return _respond(req_id, {
-                "content": [{"type": "text", "text": json.dumps(result, default=str)}],
+            text = json.dumps(result, default=str)
+            response: dict[str, Any] = {
+                "content": [{"type": "text", "text": text}],
                 "isError": False,
-            })
+            }
+            if tool_name in OUTPUT_SCHEMAS and isinstance(result, dict):
+                # same payload as the text block, JSON-normalised (default=str)
+                # so structuredContent and text can never disagree
+                response["structuredContent"] = json.loads(text)
+            return _respond(req_id, response)
         except Exception as exc:
             MCP_TOOL_LATENCY_MS.labels(tool=tool_name).observe((_t.monotonic() - _start) * 1000)
             MCP_TOOL_CALLS.labels(tool=tool_name, status="error").inc()
@@ -1326,7 +1442,7 @@ async def _handle_mcp(request: Request) -> Response:
         params = body.get("params", {})
         prompt_name = params.get("name", "")
         if prompt_name not in _PROMPTS:
-            return _jsonrpc_error(req_id, -32602, f"Unknown prompt: {prompt_name}")
+            return _error(req_id, -32602, f"Unknown prompt: {prompt_name}")
         prompt = _PROMPTS[prompt_name]
         args = params.get("arguments", {}) or {}
         messages = []
@@ -1343,7 +1459,7 @@ async def _handle_mcp(request: Request) -> Response:
     if method == "ping":
         return _respond(req_id, {})
 
-    return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+    return _error(req_id, -32601, f"Method not found: {method}")
 
 
 async def _tool_directory(request: Request) -> JSONResponse:

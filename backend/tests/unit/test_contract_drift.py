@@ -1,0 +1,653 @@
+"""Cross-component contract pins and deep-dive review regressions.
+
+Split from the former test_rag_and_mcp.py — TestCase classes moved wholesale."""
+
+import unittest
+
+from app.core.index_store import index_metadata_store
+from app.rag.retrieval.graph import graph_index
+from app.rag.retrieval.semantic import semantic_index
+
+
+class ReviewFixesTestCase(unittest.TestCase):
+    """Regression tests from the 2026-10-01 deep-dive review."""
+
+    def setUp(self) -> None:
+        semantic_index.reset()
+        graph_index.reset()
+        index_metadata_store.reset()
+
+    def test_batch_blast_radius_counts_string_edges(self) -> None:
+        """combined_impact was all-zeros: aggregation expected dict edges but
+        lists carry plain strings — the isinstance guard skipped everything."""
+        from app.mcp.tools.graph_read_tools import batch_blast_radius
+
+        graph_index.upsert_symbol("app::wallet::debit", calls=["app::ledger::record"])
+        graph_index.upsert_symbol("app::audit::check", calls=["app::wallet::debit"])
+        result = batch_blast_radius(["app::wallet::debit"])
+        ci = result["combined_impact"]
+        self.assertGreaterEqual(ci["total_unique_callees"], 1)
+
+    def test_search_symbols_filters_wildcard_noise(self) -> None:
+        """`_` wildcard bindings must not appear in search results."""
+        from app.mcp.tools.graph_read_tools import search_symbols
+
+        graph_index.upsert_symbol("app::handlers::_")
+        graph_index.upsert_symbol("app::handlers::real_fn")
+        result = search_symbols("handlers")
+        names = [s["symbol_id"] for s in result["symbols"]]
+        self.assertNotIn("app::handlers::_", names)
+        self.assertIn("app::handlers::real_fn", names)
+
+    def test_traverse_summary_counts_per_hop_level(self) -> None:
+        """summary_only must return per-BFS-hop counts, not per-symbol rows
+        with a sequential index masquerading as hop distance."""
+        from app.mcp.tools.graph_read_tools import traverse_graph
+
+        graph_index.upsert_symbol("app::a::root", calls=["app::b::mid"])
+        graph_index.upsert_symbol("app::b::mid", calls=["app::c::leaf"])
+        result = traverse_graph("app::a::root", depth=2, summary_only=True)
+        levels = result["summary"]
+        self.assertGreaterEqual(len(levels), 2)
+        self.assertEqual(levels[0]["hop"], 1)
+        self.assertEqual(levels[1]["hop"], 2)
+        self.assertGreaterEqual(levels[1]["cumulative_reachable"], 2)
+
+
+class ContractDriftTestCase(unittest.TestCase):
+    """Pin the interfaces between components so they cannot drift silently.
+    Every test here corresponds to a real outage from 2026-10-02."""
+
+    def test_make_decision_schema_state_cap_matches_code(self):
+        """The schema advertised 8000-char states while code enforced 2000 —
+        every spec-following client was rejected."""
+        from app.mcp import readonly_server
+        import re
+
+        schema = readonly_server._TOOLS["make_decision"]["schema"]
+        m = re.search(r"max (\d+) chars", schema["properties"]["state"]["description"])
+        self.assertIsNotNone(m, "state description must state the cap")
+        from app.core import systemone
+        self.assertEqual(int(m.group(1)), systemone.MAX_STATE_CHARS,
+                         "advertised cap must equal enforced cap")
+
+    def test_docstring_state_cap_matches_code(self):
+        from app.mcp.tools.graph_read_tools import make_decision
+        from app.core import systemone
+        import re
+
+        doc = make_decision.__doc__ or ""
+        m = re.search(r"max (\d+) chars", doc)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), systemone.MAX_STATE_CHARS)
+
+    def test_feedback_stats_keys_cover_tick_requirements(self):
+        """get_feedback_stats never returned total_feedback; the tick
+        KeyError'd on it every cycle for months, invisibly."""
+        import inspect
+        import re
+
+        from app.rag.reinforcement import agent, ai_feedback_store
+
+        source = inspect.getsource(ai_feedback_store.get_feedback_stats)
+        tick_source = inspect.getsource(agent)
+        # keys the tick reads
+        required = {"total_feedback"}
+        re.search(r"fb_stats\.get\(\"(\w+)\", 0\)|fb_stats\[\"(\w+)\"\]", tick_source)
+        keys_used = set(re.findall(r"fb_stats(?:\.get)?\[?\"(\w+)\"", tick_source)) | required
+        # keys the store returns
+        returned = set(re.findall(r"\"(\w+)\":", source))
+        missing = keys_used - returned - {"get"}
+        self.assertFalse(missing, f"tick reads keys the store never returns: {missing}")
+
+    def test_deployer_guard_matches_indexing_log_lines(self):
+        """The deployer's indexing-deferral grep matched NONE of the actual
+        log lines — a mid-index deploy would have killed a 1.8h build."""
+        import re
+        from pathlib import Path
+
+        deployer = Path("/app/scripts/auto-deploy.sh")
+        if not deployer.exists():
+            self.skipTest("scripts/ not mounted (running outside run-tests.sh)")
+        deployer_text = deployer.read_text()
+        m = re.search(r'grep -qE "([^"]+)"', deployer_text)
+        self.assertIsNotNone(m, "deployer must have an indexing guard")
+        guard = re.compile(m.group(1))
+
+        sources = {
+            Path("/app/app/rag/indexing_service.py").read_text(),
+            Path("/app/app/rag/retrieval/weaviate_semantic.py").read_text(),
+        }
+        # every logged message the guard relies on must exist in the source
+        for literal in ("Embedded and inserted", "Rebuilding semantic index", "Building new graph"):
+            self.assertTrue(any(literal in src for src in sources),
+                            f"indexing no longer logs '{literal}' — guard is stale")
+            self.assertTrue(guard.search(literal), f"guard regex does not match '{literal}'")
+
+    def test_negative_asymmetry_counters_entrenchment(self):
+        from app.rag.reinforcement.feedback_store import compute_boost_weight
+        # 19 accumulated positives vs 1 correction: k=1 kept it at 0.72 (entrenched)
+        w_k2 = compute_boost_weight(19, 1)
+        self.assertLess(w_k2, 19 / 25, "one correction must dent the k=1 entrenchment (0.72)")
+        # a fresh symbol with one negative goes clearly negative
+        self.assertLess(compute_boost_weight(0, 1), 0)
+        # with k=2 the neutral point is p = 2n, not p = n
+        self.assertAlmostEqual(compute_boost_weight(10, 5), 0.0)
+
+    def test_pseudo_symbols_rejected_from_feedback(self):
+        from unittest.mock import patch
+
+        from app.rag.reinforcement import feedback_store
+
+        def _boom(*a, **k):
+            raise AssertionError("store must not be touched for pseudo-symbols")
+
+        with patch.object(feedback_store, "_ensure_schema", _boom), \
+                patch.object(feedback_store, "_connect", _boom):
+            feedback_store.record_feedback("q", "fastag::netc_handlers::module_exports", 0.5, 1)
+            feedback_store.record_feedback("q", "x::y::file_summary", 0.5, 1)
+
+    def test_diff_deleted_symbols_scoped_to_diff(self):
+        from app.rag.diff_parser import resolve_diff_symbols
+
+        class FakeGraph:
+            def search_symbols(self, name, limit=20):
+                if name != "fetch_uam_users_map":
+                    return []
+                return [
+                    {"symbol_id": "crates::wallet::queries::fetch_uam_users_map"},
+                    {"symbol_id": "dashboard::admin::fetch_uam_users_map"},
+                ][:limit]
+
+        diff = "\n".join([
+            "--- a/crates/wallet/queries.rs",
+            "+++ b/crates/wallet/queries.rs",
+            "@@ -10,2 +10,1 @@",
+            "-fn fetch_uam_users_map() -> Map {",
+            "-fn gone_helper() {}",
+        ])
+        resolved = resolve_diff_symbols(diff, FakeGraph())
+        ids = [s["symbol_id"] for s in resolved["deleted_symbols"]]
+        self.assertEqual(ids, ["crates::wallet::queries::fetch_uam_users_map"],
+                         "deleted symbols must resolve only within the diff's modules — "
+                         "global resolution invented deletions in files not in the diff")
+
+    def test_risk_markers_unsafe_ffi_panic(self):
+        from app.rag.ingestion.observations import extract_observations
+        src = "\n".join([
+            "fn raw() {",
+            "    unsafe { std::ptr::write(p, 1); }",
+            "}",
+            "extern \"C\" {",
+            "    fn ext_call(x: i32) -> i32;",
+            "}",
+            "fn boom() {",
+            "    panic!(\"unreachable state\");",
+            "}",
+        ])
+        obs = extract_observations(src, "t.rs", [])
+        kinds = {o.kind for o in obs}
+        self.assertIn("unsafe_block", kinds)
+        self.assertIn("ffi_boundary", kinds)
+        self.assertIn("panic_path", kinds)
+
+    def test_unwrap_density_flagged(self):
+        from app.schemas.codebase import CodeChunk
+        from app.rag.ingestion.observations import extract_observations
+        body = ["fn risky() {"] + [f"    let v{x} = opt{x}.unwrap();" for x in range(6)] + ["}"]
+        content = "\n".join(body)
+        chunk = CodeChunk(symbol_id="m::risky", file_path="t.rs", kind="fn",
+                          content=content, start_line=1, end_line=len(body))
+        obs = extract_observations(content, "t.rs", [chunk])
+        dense = [o for o in obs if o.kind == "unwrap_density"]
+        self.assertEqual(len(dense), 1)
+        self.assertIn("6 unwrap", dense[0].detail)
+
+    def test_block_comment_fns_not_indexed(self):
+        from app.rag.ingestion.tree_sitter import extract_rust_chunks
+        src = "\n".join([
+            "/*",
+            "fn is_eligible_for_post_dated_cb() -> bool {",
+            "    false // old version, dead",
+            "}",
+            "*/",
+            "fn is_eligible_for_post_dated_cb() -> bool {",
+            "    true",
+            "}",
+        ])
+        chunks = extract_rust_chunks("crates/x.rs", src)
+        fns = [c for c in chunks if c.symbol_id.endswith("is_eligible_for_post_dated_cb")]
+        self.assertEqual(len(fns), 1, "fn inside /* */ must not be indexed as live")
+
+    def test_block_comment_dead_code_observed(self):
+        from app.rag.ingestion.observations import extract_observations
+        src = "/*\nfn old_fn(x: u32) -> u32 {\n    let y = x + 1;\n    y\n}\n*/\nfn live() {}"
+        obs = extract_observations(src, "t.rs", [])
+        [o for o in obs if o.kind == "commented_code" and "/*" in o.detail or "dead code" in o.detail]
+        self.assertTrue(any("dead code" in (o.detail or "") for o in obs), f"expected dead-code observation, got {[o.kind for o in obs]}")
+
+    def test_in_body_modification_via_hunk_header(self):
+        from app.rag.diff_parser import extract_symbols_from_diff
+        diff = "\n".join([
+            "--- a/crates/wallet/core.rs",
+            "+++ b/crates/wallet/core.rs",
+            "@@ -40,6 +40,7 @@ fn settle_transaction",
+            "     let tx = begin();",
+            "+    let guard = acquire_lock();",
+            "     Ok(())",
+        ])
+        extraction = extract_symbols_from_diff(diff)
+        self.assertIn("settle_transaction", extraction["modified_symbols"],
+                      "in-body changes must attribute to the enclosing fn from the hunk header")
+
+    def test_is_test_detection(self):
+        from app.rag.ingestion.tree_sitter import extract_rust_chunks
+        src = "\n".join([
+            "#[cfg(test)]",
+            "mod tests {",
+            "    use super::*;",
+            "    #[test]",
+            "    fn settles_ok() { assert!(true); }",
+            "    #[tokio::test]",
+            "    async fn async_path() { assert!(true); }",
+            "}",
+            "fn production_fn() -> u32 { 1 }",
+        ])
+        chunks = {c.symbol_id.split("::")[-1]: c for c in extract_rust_chunks("crates/wallet.rs", src)}
+        self.assertTrue(chunks["settles_ok"].is_test, "#[test] inside cfg(test) mod must be marked")
+        self.assertTrue(chunks["async_path"].is_test, "#[tokio::test] must be marked")
+        self.assertTrue(chunks["production_fn"] is not None and not chunks["production_fn"].is_test,
+                        "production fn must NOT be marked")
+
+    def test_is_test_standalone_attr(self):
+        from app.rag.ingestion.tree_sitter import extract_rust_chunks
+        src = "\n".join([
+            "/// doc for real fn",
+            "fn process_payment() {}",
+            "#[test]",
+            "fn direct_test() { assert_eq!(1, 1); }",
+        ])
+        chunks = {c.symbol_id.split("::")[-1]: c for c in extract_rust_chunks("crates/pay.rs", src)}
+        self.assertTrue(chunks["direct_test"].is_test, "standalone #[test] fn must be marked")
+        self.assertFalse(chunks["process_payment"].is_test, "preceding fn must not inherit the flag")
+
+    def test_is_test_detection_wrapper_attr_forms(self):
+        from app.rag.ingestion.tree_sitter import extract_rust_chunks
+        src = "\n".join([
+            "#[test(tokio::test)]",
+            "async fn wrapper_form() { assert!(true); }",
+            "#[actix_web::test]",
+            "async fn actix_form() { assert!(true); }",
+            "#[test(flavor = \"multi_thread\")]",
+            "async fn flavored_form() { assert!(true); }",
+            "fn production_sibling() {}",
+        ])
+        chunks = {c.symbol_id.split("::")[-1]: c for c in extract_rust_chunks("crates/netc.rs", src)}
+        self.assertTrue(chunks["wrapper_form"].is_test, "#[test(tokio::test)] must be marked")
+        self.assertTrue(chunks["actix_form"].is_test, "#[actix_web::test] must be marked")
+        self.assertTrue(chunks["flavored_form"].is_test, "#[test(flavor = ...)] must be marked")
+        self.assertFalse(chunks["production_sibling"].is_test, "plain fn must not be marked")
+
+    def test_is_test_file_path_rule(self):
+        from app.rag.ingestion.tree_sitter import extract_rust_chunks, is_test_file_path
+        self.assertTrue(is_test_file_path("src/fastag/tests/low_balance_core_tests.rs"))
+        self.assertTrue(is_test_file_path("crates/wallet_test.rs"))
+        self.assertTrue(is_test_file_path("tests/integration.rs"))
+        self.assertFalse(is_test_file_path("src/fastag/product/core/netc_transaction_core.rs"))
+        src = "fn setup_helper() -> u32 { 1 }\n\nfn calculate_dynamic_low_balance_threshold() {}"
+        chunks = extract_rust_chunks("src/fastag/tests/low_balance_core_tests.rs", src)
+        self.assertTrue(all(c.is_test for c in chunks),
+                        "everything under src/**/tests/ must be flagged test even without #[test] attrs")
+
+    def test_alias_qualified_call_resolves(self):
+        from app.rag.indexing_service import (
+            _build_import_map,
+            _build_name_index,
+            _build_path_index,
+            _extract_call_targets,
+        )
+        from app.rag.ingestion.tree_sitter import _extract_use_statements
+        from app.schemas.codebase import CodeChunk
+        chunks = [
+            CodeChunk(
+                symbol_id="crates::wallet::queries::transactions::find_by_ref_id",
+                file_path="crates/wallet/queries/transactions.rs",
+                kind="fn",
+                content="pub async fn find_by_ref_id() {}",
+                start_line=1,
+                end_line=1,
+            ),
+            CodeChunk(
+                symbol_id="fastag::storage::queries::unsettled_transaction_queries::find_by_ref_id",
+                file_path="src/fastag/storage/queries/unsettled_transaction_queries.rs",
+                kind="fn",
+                content="pub async fn find_by_ref_id() {}",
+                start_line=1,
+                end_line=1,
+            ),
+        ]
+        name_index = _build_name_index(chunks)
+        path_index = _build_path_index(chunks)
+        use_src = "use wallet::queries::transactions as wallet_transaction_queries;\n"
+        import_map = _build_import_map(_extract_use_statements(use_src))
+        caller = CodeChunk(
+            symbol_id="fastag::product::core::netc_transaction_core::fetch_transaction_id",
+            file_path="src/fastag/product/core/netc_transaction_core.rs",
+            kind="fn",
+            content="match wallet_transaction_queries::find_by_ref_id(db, &ref_id).await {",
+            start_line=130,
+            end_line=133,
+        )
+        calls = _extract_call_targets(caller, name_index, path_index, import_map)
+        self.assertIn("crates::wallet::queries::transactions::find_by_ref_id", calls,
+                      "aliased prefix must expand through the import map")
+        self.assertNotIn("fastag::storage::queries::unsettled_transaction_queries::find_by_ref_id", calls,
+                         "alias expansion must not leak into same-named symbols in other modules")
+
+    def test_imported_name_resolves_exact_symbol(self):
+        from app.rag.indexing_service import (
+            _build_import_map,
+            _build_name_index,
+            _extract_call_targets,
+        )
+        from app.rag.ingestion.tree_sitter import _extract_use_statements
+        from app.schemas.codebase import CodeChunk
+        chunks = [
+            CodeChunk(symbol_id="crates::wallet::queries::transactions::find_by_ref_id",
+                      file_path="crates/wallet/queries/transactions.rs", kind="fn",
+                      content="pub async fn find_by_ref_id() {}", start_line=1, end_line=1),
+            CodeChunk(symbol_id="fastag::storage::queries::unsettled_transaction_queries::find_by_ref_id",
+                      file_path="src/fastag/storage/queries/unsettled_transaction_queries.rs", kind="fn",
+                      content="pub async fn find_by_ref_id() {}", start_line=1, end_line=1),
+            CodeChunk(symbol_id="fastag::storage::queries::customer_queries::find_by_ref_id",
+                      file_path="src/fastag/storage/queries/customer_queries.rs", kind="fn",
+                      content="pub async fn find_by_ref_id() {}", start_line=1, end_line=1),
+        ]
+        name_index = _build_name_index(chunks)
+        use_src = "use wallet::queries::transactions::find_by_ref_id;\n"
+        import_map = _build_import_map(_extract_use_statements(use_src))
+        caller = CodeChunk(symbol_id="fastag::handler::run", file_path="src/fastag/handler.rs", kind="fn",
+                           content="find_by_ref_id(db, &ref_id).await", start_line=1, end_line=1)
+        calls = _extract_call_targets(caller, name_index, None, import_map)
+        self.assertEqual(calls, ["crates::wallet::queries::transactions::find_by_ref_id"],
+                         "imported name must resolve to the exact symbol, not all same-named candidates")
+
+    def test_compute_coverage_set_based_and_test_files(self):
+        import tempfile
+        from pathlib import Path
+
+        from app.mcp.tools.graph_read_tools import compute_coverage
+        from app.schemas.codebase import CodeChunk
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir)
+            (repo / "src" / "fastag" / "tests").mkdir(parents=True)
+            (repo / "src" / "fastag" / "tests" / "low_balance_core_tests.rs").write_text("fn x() {}\n")
+            (repo / "src" / "fastag" / "tests" / "covered_tests.rs").write_text("fn y() {}\n")
+            (repo / "src" / "core.rs").write_text("fn z() {}\n")
+            chunks = [
+                CodeChunk(symbol_id="core::z", file_path="src/core.rs", kind="fn",
+                          content="fn z() {}", start_line=1, end_line=1),
+                CodeChunk(symbol_id="covered_tests::y", file_path="src/fastag/tests/covered_tests.rs", kind="fn",
+                          content="fn y() {}", start_line=1, end_line=1),
+                CodeChunk(symbol_id="covered_tests::file_summary", file_path="src/fastag/tests/covered_tests.rs",
+                          kind="file_summary", content="summary", start_line=1, end_line=1),
+            ]
+            coverage = compute_coverage(temp_dir, chunks)
+            self.assertEqual(coverage["rust_files_on_disk"], 3)
+            self.assertEqual(coverage["files_indexed"], 2)
+            self.assertEqual(coverage["missing_count"], 1)
+            self.assertEqual(coverage["missing_from_index"],
+                             ["src/fastag/tests/low_balance_core_tests.rs"])
+            self.assertEqual(coverage["test_files_zero_symbols_count"], 1)
+            self.assertEqual(coverage["test_files_zero_symbols"],
+                             ["src/fastag/tests/low_balance_core_tests.rs"])
+
+    def test_get_tests_for_symbol(self):
+        from app.rag.retrieval.graph import graph_index
+        graph_index.upsert_symbol("crates::x::pay", metadata={"kind": "fn", "file_path": "crates/x.rs"})
+        graph_index.upsert_symbol(
+            "crates::x::tests::t1", calls=["crates::x::pay"],
+            metadata={"kind": "fn", "file_path": "crates/x.rs", "is_test": True, "start_line": 5, "end_line": 7},
+        )
+        graph_index.upsert_symbol(
+            "crates::x::tests::t2", uses=["crates::x::pay"],
+            metadata={"kind": "fn", "file_path": "crates/x.rs", "is_test": True, "start_line": 9, "end_line": 11},
+        )
+        graph_index.upsert_symbol(
+            "crates::x::prod_caller", calls=["crates::x::pay"],
+            metadata={"kind": "fn", "file_path": "crates/x.rs"},
+        )
+        from app.mcp.tools import graph_read_tools as grt
+        out = grt.get_tests_for_symbol("crates::x::pay")
+        self.assertEqual(out["test_count"], 2)
+        self.assertEqual(out["tests_calling"][0]["symbol_id"], "crates::x::tests::t1")
+        self.assertEqual(out["tests_referencing_type"][0]["relation"], "type_reference")
+        self.assertTrue(out["test_files"])
+        # production caller must not appear in test results
+        self.assertNotIn("crates::x::prod_caller", str(out["tests_calling"]))
+
+    def test_risk_score_excludes_tests(self):
+        from app.rag.retrieval.graph import graph_index
+        graph_index.upsert_symbol("crates::x::pay", metadata={"kind": "fn"})
+        for i in range(12):  # 12 test callers would be 'medium' alone
+            graph_index.upsert_symbol(
+                f"crates::x::tests::t{i}", calls=["crates::x::pay"],
+                metadata={"kind": "fn", "is_test": True},
+            )
+        from app.mcp.tools import _common, graph_read_tools as grt
+        _common._TEST_SYMBOLS_CACHE = (0.0, set())  # rebind where _test_symbol_ids reads it
+        out = grt.get_blast_radius("crates::x::pay")
+        self.assertEqual(out["test_caller_count"], 12)
+        self.assertEqual(out["risk_score"], "low", "12 test-only callers must not inflate production risk")
+
+    def test_recent_changes_near(self):
+        from unittest.mock import patch
+        from app.rag.retrieval.graph import graph_index
+        from types import SimpleNamespace
+        graph_index.upsert_symbol("crates::x::pay", metadata={"kind": "fn", "file_path": "crates/x/pay.rs"})
+        graph_index.upsert_symbol("crates::x::caller", calls=["crates::x::pay"], metadata={"kind": "fn", "file_path": "crates/x/caller.rs"})
+        snap = SimpleNamespace(chunks=[
+            SimpleNamespace(symbol_id="crates::x::pay", file_path="crates/x/pay.rs", start_line=1, end_line=10, is_test=False, kind="fn"),
+            SimpleNamespace(symbol_id="crates::x::caller", file_path="crates/x/caller.rs", start_line=1, end_line=5, is_test=False, kind="fn"),
+        ])
+        fake_history = [
+            {"hash": "a" * 40, "date": "2026-10-01T10:00:00 +0000", "author": "dev1", "subject": "fix pay", "files": ["crates/x/pay.rs"]},
+            {"hash": "b" * 40, "date": "2026-09-28T10:00:00 +0000", "author": "dev2", "subject": "tune caller", "files": ["crates/x/caller.rs"]},
+            {"hash": "c" * 40, "date": "2026-09-20T10:00:00 +0000", "author": "dev3", "subject": "unrelated", "files": ["crates/other.rs"]},
+        ]
+        from app.mcp.tools import graph_read_tools as grt
+        with patch("app.rag.ingestion.git_ingestor.get_recent_history", return_value=fake_history), \
+             patch("app.core.index_store.index_metadata_store.load_snapshot", return_value=snap):
+            out = grt.recent_changes_near("crates::x::pay", days=30)
+        self.assertEqual(out["direct_commit_count"], 1)
+        self.assertEqual(out["direct_commits"][0]["subject"], "fix pay")
+        self.assertEqual(out["blast_radius_commit_count"], 1, "caller file commit must surface via blast radius")
+        self.assertEqual(out["blast_radius_commits"][0]["subject"], "tune caller")
+
+    def test_find_hotspots(self):
+        from unittest.mock import patch
+        from app.rag.retrieval.graph import graph_index
+        from types import SimpleNamespace
+        # churny, connected, untested -> hotspot
+        graph_index.upsert_symbol("crates::x::hot", metadata={"kind": "fn", "file_path": "crates/x/hot.rs"})
+        for i in range(8):
+            graph_index.upsert_symbol(f"crates::x::c{i}", calls=["crates::x::hot"], metadata={"kind": "fn", "file_path": "crates/x/other.rs"})
+        # churny but trivial, no symbols
+        snap = SimpleNamespace(chunks=[
+            SimpleNamespace(symbol_id="crates::x::hot", file_path="crates/x/hot.rs", start_line=1, end_line=20, is_test=False, kind="fn"),
+        ])
+        fake_churn = {"crates/x/hot.rs": 9, "crates/x/empty.rs": 50}
+        from app.mcp.tools import graph_read_tools as grt
+        with patch("app.rag.ingestion.git_ingestor.get_file_churn", return_value=fake_churn), \
+             patch("app.core.index_store.index_metadata_store.load_snapshot", return_value=snap):
+            out = grt.find_hotspots(days=30)
+        self.assertEqual(out["hotspot_count"], 1, "empty.rs has churn but no indexed symbols")
+        h = out["hotspots"][0]
+        self.assertEqual(h["file_path"], "crates/x/hot.rs")
+        self.assertEqual(h["components"]["commits"], 9)
+        self.assertEqual(h["anchor_symbol"]["test_callers"], 0)
+        self.assertGreater(h["score"], 9, "untested + connected must amplify beyond raw churn")
+
+    def test_golden_eval_scoring(self):
+        from unittest.mock import patch
+        from app.rag.retrieval.graph import graph_index
+        graph_index.upsert_symbol("crates::x::pay", metadata={"kind": "fn", "file_path": "crates/x.rs"})
+        graph_index.upsert_symbol("crates::x::other", metadata={"kind": "fn", "file_path": "crates/x.rs"})
+        from app.rag.reinforcement import golden_eval as ge
+
+        def fake_pairs():
+            return [
+                {"query": "payment flow", "symbol_id": "crates::x::pay"},
+                {"query": "other thing", "symbol_id": "crates::x::pay"},
+            ]
+
+        def fake_search(query, limit=10):
+            results = [{"symbol_id": "crates::x::pay", "score": 0.9}]
+            if query == "other thing":
+                results = [{"symbol_id": "crates::x::other", "score": 0.8}]  # miss
+            return {"results": results}
+
+        with patch.object(ge, "build_golden_set", fake_pairs), \
+             patch("app.mcp.tools.graph_read_tools.semantic_search", fake_search):
+            out = ge.run_eval()
+        self.assertEqual(out["golden_pairs"], 2)
+        self.assertEqual(out["hit_at_5"], 0.5)
+        self.assertEqual(out["hit_at_10"], 0.5)
+        self.assertAlmostEqual(out["mrr"], 0.5)  # rank-1 hit + one miss
+        self.assertEqual(out["miss_count"], 1)
+        self.assertEqual(out["misses"][0]["query"], "other thing")
+
+    def test_find_cycles(self):
+        from app.rag.retrieval.graph import graph_index
+        from app.mcp.tools import graph_read_tools as grt
+        # a::x <-> b::y cycle, c::z independent
+        graph_index.upsert_symbol("a::x", calls=["b::y"], metadata={"kind": "fn"})
+        graph_index.upsert_symbol("b::y", calls=["a::x"], metadata={"kind": "fn"})
+        graph_index.upsert_symbol("c::z", calls=["a::x"], metadata={"kind": "fn"})
+        out = grt.find_cycles()
+        self.assertEqual(out["cycle_count"], 1)
+        self.assertEqual(out["cycles"][0]["modules"], ["a", "b"])
+        self.assertEqual(out["cycles"][0]["internal_edges"], 2)
+
+    def test_click_through_mining(self):
+        from unittest.mock import patch
+        from app.rag.retrieval.graph import graph_index
+        graph_index.upsert_symbol("crates::x::pay", metadata={"kind": "fn", "file_path": "crates/x.rs"})
+        from app.mcp.tools import graph_read_tools as grt
+        grt._RECENT_SEARCHES.clear()
+        recorded = []
+        with patch("app.rag.reinforcement.feedback_store.record_feedback",
+                   side_effect=lambda **kw: recorded.append(kw)):
+            grt._RECENT_SEARCHES["q1"] = {"query": "payment flow", "at": grt.time.monotonic() - 5,
+                                          "results": ["crates::x::pay", "crates::x::other"]}
+            grt._record_click_through("crates::x::pay")
+            grt._record_click_through("crates::x::unrelated")  # not in results — no signal
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["query_text"], "payment flow")
+        self.assertIn("implicit", recorded[0]["reason"])
+        self.assertNotIn("q1", grt._RECENT_SEARCHES, "consumed click-through must not double-count")
+
+    def test_feedback_rejects_fabricated_symbols(self):
+        from app.rag.reinforcement import ai_feedback_store
+        out = ai_feedback_store.submit_feedback(
+            client_id="test", pr_context=None, tools_called=[],
+            results_used=[{"symbol_id": "totally::made::up", "helpful": True}],
+            results_expected=None, quality_rating=3, improvement_suggestions=None,
+        )
+        self.assertEqual(out["status"], "rejected")
+        self.assertIn("fabricated", out["reason"])
+
+    def test_tool_registry_pinned(self):
+        """The tool set is a public contract — additions/removals must be
+        deliberate (bump TOOL_SCHEMA_VERSION), never accidental."""
+        from app.mcp import readonly_server
+        expected = {
+            "search", "blast_radius",  # consolidated (1.4.0); the per-mode names stay as aliases
+            "search_symbols", "search_symbols_enhanced", "search_symbols_batch",
+            "find_field_access", "find_string_producers",
+            "get_blast_radius",
+            "get_blast_radius_detailed", "batch_blast_radius", "get_symbol_content",
+            "get_symbols_in_file", "semantic_search", "analyze_pr_diff",
+            "find_dependency_path", "traverse_graph", "get_graph_stats",
+            "get_index_meta", "submit_search_feedback", "submit_ai_feedback",
+            "get_reinforcement_stats",
+            "find_warnings_in_blast_radius", "diff_modules", "make_decision",
+            "resolve_stacktrace", "find_dead_code", "get_tests_for_symbol",
+            "recent_changes_near", "find_hotspots", "find_cycles", "get_crate_graph",
+        }
+        actual = set(readonly_server._TOOLS.keys())
+        self.assertEqual(actual, expected,
+                         f"tool registry drifted: added={actual - expected}, removed={expected - actual} — "
+                         "update this pin AND bump TOOL_SCHEMA_VERSION")
+        for name, spec in readonly_server._TOOLS.items():
+            self.assertIn("handler", spec, f"{name} missing handler")
+            self.assertIn("schema", spec, f"{name} missing schema")
+
+    def test_prompts_capability(self):
+        from app.mcp import readonly_server
+        self.assertIn("prompts", readonly_server._CAPABILITIES)
+        self.assertIn("pr_review", readonly_server._PROMPTS)
+        prompt = readonly_server._PROMPTS["pr_review"]
+        self.assertTrue(any("{diff}" in m["content"].get("text", "") for m in prompt["messages"]),
+                        "pr_review prompt must accept the diff argument")
+
+    def test_visibility_detection_and_risk(self):
+        from app.rag.ingestion.tree_sitter import extract_rust_chunks
+        src = "\n".join([
+            "pub fn public_api() {}",
+            "pub(crate) fn crate_wide() {}",
+            "fn internal_helper() {}",
+        ])
+        chunks = {c.symbol_id.split("::")[-1]: c for c in extract_rust_chunks("crates/v.rs", src)}
+        self.assertEqual(chunks["public_api"].visibility, "pub")
+        self.assertEqual(chunks["crate_wide"].visibility, "pub_crate")
+        self.assertEqual(chunks["internal_helper"].visibility, "private")
+
+    def test_private_symbol_risk_relief(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from app.rag.retrieval.graph import graph_index
+        graph_index.upsert_symbol("crates::x::private_fn", metadata={"kind": "fn"})
+        for i in range(15):  # 15 callers would be 'high' for a pub symbol
+            graph_index.upsert_symbol(f"crates::x::c{i}", calls=["crates::x::private_fn"], metadata={"kind": "fn"})
+        from app.mcp.tools import graph_read_tools as grt
+        snap = SimpleNamespace(chunks=[
+            SimpleNamespace(symbol_id="crates::x::private_fn", file_path="crates/x.rs",
+                            start_line=1, end_line=5, is_test=False, kind="fn", visibility="private"),
+        ])
+        with patch("app.core.index_store.index_metadata_store.load_snapshot", return_value=snap):
+            out = grt.get_blast_radius("crates::x::private_fn")
+        self.assertEqual(out["visibility"], "private")
+        self.assertIn("visibility_relief", out["risk_factors"])
+        # 15 callers * 0.4 = 6 effective -> below the >10 'high' threshold
+        self.assertEqual(out["risk_score"], "medium")
+
+    def test_query_cache_roundtrip_and_gen_invalidation(self):
+        from app.core import query_cache as qc
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        class FakeRedis:
+            def __init__(self):
+                self.store = {}
+            def set(self, k, v, ex=None):
+                self.store[k] = v
+            def get(self, k):
+                return self.store.get(k)
+            def ping(self):
+                return True
+
+        fake = FakeRedis()
+        qc._CLIENT = fake
+        try:
+            qc.cache_set("blast_radius", {"symbol_id": "x"}, {"result": 1})
+            self.assertEqual(qc.cache_get("blast_radius", {"symbol_id": "x"}), {"result": 1})
+            # different args -> different key
+            self.assertIsNone(qc.cache_get("blast_radius", {"symbol_id": "y"}))
+            # gen change invalidates (key embeds gen)
+            with patch("app.rag.retrieval.graph.graph_index",
+                       SimpleNamespace(_active=lambda: SimpleNamespace(_gen=99))):
+                qc._CLIENT = fake
+                self.assertIsNone(qc.cache_get("blast_radius", {"symbol_id": "x"}))
+        finally:
+            qc._CLIENT = None

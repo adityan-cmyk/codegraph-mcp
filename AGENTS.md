@@ -8,10 +8,14 @@ You have access to a read-only code dependency graph via the `oncall-graph` MCP 
 
 Always use: `./scripts/run-tests.sh` — runs pytest in a `--network none` container (no network path to any backend). Protection layers: (1) `tests/unit/conftest.py` forces in-memory backends, (2) `app/core/test_guard.py` makes real-backend reset() raise under pytest, (3) the script cuts the network entirely.
 
-## Available MCP Tools (29)
+## Available MCP Tools (31)
+
+Two **consolidated** tools cover the most-used families: `search` (`mode`: name | batch | fuzzy | semantic) and `blast_radius` (`symbol_id` or `symbol_ids`, `detailed`, `summary_only`). The per-mode tools below remain available under their original names as aliases with identical output.
 
 | Tool | When to use |
 |---|---|
+| `search` | Consolidated search — `mode=name` (default, = search_symbols), `batch` (`queries` list), `fuzzy` (= search_symbols_enhanced), `semantic` (= semantic_search) |
+| `blast_radius` | Consolidated blast radius — `symbol_id` (= get_blast_radius), `+detailed=true` (= get_blast_radius_detailed), or `symbol_ids` (= batch_blast_radius) |
 | `search_symbols` | FIRST — find exact symbol_ids by partial name (e.g. "CatalogClient") |
 | `search_symbols_batch` | Resolve many names in ONE call (imports, call targets) — cuts round trips |
 | `search_symbols_enhanced` | When search_symbols returns 0 — searches file paths, short names, fuzzy matching |
@@ -117,5 +121,5 @@ Shows how many symbols are boosted/penalized from accumulated feedback.
 
 - The MCP server is **stateless** — no session required. You can call `tools/list` and `tools/call` directly.
 - The graph indexes a Rust codebase by default. Python, Java, and TypeScript/React are opt-in via `CODEGRAPH_LANGUAGES` (see `docs/languages.md`). Symbol IDs use `::` paths in every language — `crates::catalog::client::CatalogClient` (rust), `acme.billing.service::BillingService::charge` (python), `com.acme.billing::InvoiceService::total` (java), `src/components/Button::Button` (typescript).; `get_blast_radius(usage_modes_filter=["jsx_render"])` lists what renders a React component.
-- All 29 tools are available at `http://<host-ip>:8002/mcp` via MCP JSON-RPC.
+- All 31 tools are available at `http://<host-ip>:8002/mcp` via MCP JSON-RPC.
 - The feedback API is at `http://<host-ip>:8000/api/feedback/`.
