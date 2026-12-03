@@ -38,3 +38,14 @@ class IndexMetadataRepository(ABC):
 
     def set_meta(self, key: str, value: str) -> None:
         return None
+
+    def get_active_snapshot_id(self) -> str | None:
+        """Id of the active snapshot (recorded in the active-build pointer)."""
+        return None
+
+    def get_meta_entry(self, key: str) -> tuple[str, object] | None:
+        """(value, updated_at) — updated_at None when the backend has no
+        timestamps. Lets startup tell a mirror written AFTER the active-build
+        pointer (an older image that only writes mirrors) from a stale one."""
+        value = self.get_meta(key)
+        return (value, None) if value is not None else None

@@ -1,7 +1,9 @@
 import asyncio
 from fastapi import APIRouter, HTTPException, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from app.rag.indexing_service import IndexingSecurityError, RebuildInProgressError, index_rust_repository, replay_indexes_from_storage, semantic_rebuild_is_in_progress, reindex_semantic_only
+from app.core.config import settings
+from app.rag.indexing_service import EvalGateRefusedError, IndexingSecurityError, RebuildInProgressError, index_rust_repository, replay_indexes_from_storage, resolve_repository_path, semantic_rebuild_is_in_progress, reindex_semantic_only
 from app.rag.ingestion.git_ingestor import ingest_incremental, get_last_indexed_commit, get_current_head
 from app.rag.retrieval.graph import graph_index
 from app.rag.retrieval.semantic import semantic_index
@@ -31,8 +33,45 @@ def send_daily_digest() -> dict:
     return {"digest_sent": True}
 
 
+def _external_indexer() -> bool:
+    """INDEXER_MODE=external: this process never mutates indexes — mutation
+    endpoints enqueue an index_jobs row for the indexer process and answer
+    202 {job_id}; poll GET /api/index/jobs/{job_id}."""
+    return settings.indexer_mode == "external"
+
+
+def _enqueue(kind: str, args: dict | None = None) -> JSONResponse:
+    from app.indexer.jobs import enqueue_index_job
+
+    try:
+        body = enqueue_index_job(kind, args, requested_by="api")
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail=f"Index job queue unavailable: {exc}") from exc
+    return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=body)
+
+
+@router.get("/jobs/{job_id}")
+def get_index_job(job_id: int) -> dict:
+    from app.core.index_store import index_control_store
+
+    job = index_control_store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Index job was not found.")
+    return job.to_dict()
+
+
 @router.post("/repository", response_model=IndexingResult)
 async def index_repository(payload: IndexRepositoryRequest) -> IndexingResult:
+    if _external_indexer():
+        # validate here so a bad path is a 403/404 now, not a failed job later
+        try:
+            target = resolve_repository_path(payload.repository_path)
+        except IndexingSecurityError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        if not target.exists():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository path was not found.")
+        return _enqueue("full_rebuild", {"repository_path": str(target)})
     try:
         return await asyncio.to_thread(index_rust_repository, payload.repository_path)
     except FileNotFoundError as exc:
@@ -41,12 +80,16 @@ async def index_repository(payload: IndexRepositoryRequest) -> IndexingResult:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except RebuildInProgressError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except EvalGateRefusedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post("/semantic/rebuild", response_model=IndexingResult)
 def rebuild_semantic_index() -> IndexingResult:
+    if _external_indexer():
+        return _enqueue("semantic_rebuild")
     result = reindex_semantic_only()
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No persisted index snapshot was found.")
@@ -61,11 +104,17 @@ def replay_indexes() -> IndexingResult:
     Never rebuild via docker exec python — a side process swaps its own proxy,
     cleanup_other_gens then deletes the gen the live server is reading, and
     every query returns empty (2026-10-19). This endpoint is the supported
-    graph-only repair path (semantic is skipped when its collection is current)."""
+    graph-only repair path (semantic is skipped when its collection is current).
+    With INDEXER_MODE=external the indexer process runs it and the server
+    follows the active-build pointer — the safe form of the same thing."""
+    if _external_indexer():
+        return _enqueue("replay")
     try:
         result = replay_indexes_from_storage()
     except RebuildInProgressError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except EvalGateRefusedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No persisted index snapshot was found.")
     return result
@@ -78,8 +127,21 @@ def get_index_stats() -> IndexStats:
     return IndexStats(
         **semantic_stats,
         **graph_stats,
-        semantic_rebuild_in_progress=semantic_rebuild_is_in_progress(),
+        semantic_rebuild_in_progress=_rebuild_in_progress(),
     )
+
+
+def _rebuild_in_progress() -> bool:
+    if semantic_rebuild_is_in_progress():
+        return True
+    if not _external_indexer():
+        return False
+    try:
+        from app.core.index_store import index_control_store
+
+        return index_control_store.has_running_job(("full_rebuild", "semantic_rebuild", "replay"))
+    except Exception:
+        return False
 
 
 @router.get("/progress")
@@ -87,7 +149,8 @@ def get_index_progress() -> dict:
     """Human-readable progress for any in-flight index build — the 1-2h
     first index shouldn't be a black box."""
     progress: dict[str, object] = {
-        "semantic_rebuild_in_progress": semantic_rebuild_is_in_progress(),
+        "semantic_rebuild_in_progress": _rebuild_in_progress(),
+        "indexer_mode": settings.indexer_mode,
     }
     getter = getattr(semantic_index, "get_rebuild_progress", None)
     if getter:
@@ -131,6 +194,8 @@ def get_graph_neighborhood(symbol_id: str, depth: int = 1) -> GraphQueryResponse
 
 @router.post("/ingest")
 def incremental_ingest() -> dict:
+    if _external_indexer():
+        return _enqueue("incremental_ingest")
     try:
         return ingest_incremental()
     except Exception as exc:

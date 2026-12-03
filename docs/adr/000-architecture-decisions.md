@@ -79,3 +79,57 @@ Each feedback entry is scored 0.0-1.0 based on: tool usage, specificity, constru
 - Vague feedback rejected automatically
 - Only actionable feedback influences boost weights
 - At 10 accepted feedbacks, auto-build triggers
+
+# ADR-006: External Index Writer, Active-Build Pointer, Pre-Swap Eval Gate
+
+## Status
+Accepted (opt-in: `INDEXER_MODE=embedded` remains the default)
+
+## Context
+The API process served queries and also ran full rebuilds, incremental
+ingest, replay, rollback and the reinforcement agent. Builds competed with
+query latency and died with every deploy restart. Moving writes to another
+process had failed before: on 2026-10-19 a side process swapped its own graph
+proxy and then deleted the generation the live server was still reading
+(every query empty). Serving state was spread over three places (Neo4j
+`IndexMeta` marker, `index_meta_kv` row, in-process proxies), and a full build
+was promoted without checking whether it ranked worse.
+
+## Decision
+- `python -m app.indexer` is the only writer when `INDEXER_MODE=external`. It
+  holds a Postgres advisory lock for its lifetime and consumes an
+  `index_jobs` queue (claimed with `FOR UPDATE SKIP LOCKED`); the API enqueues
+  and answers 202. API-process write entrypoints refuse
+  (`IndexWriteDelegatedError`); rollback is enqueued.
+- A singleton `active_build` row (build_id, neo4j_gen, weaviate_collection,
+  snapshot_id, version) is the source of truth, written in the same
+  transaction as `build_registry.complete_build` (and after rollbacks). The
+  marker and kv row stay as mirrors; startup reads the pointer first and lets
+  a mirror win only if it was written clearly later (an older image swapped).
+- Servers *follow* the pointer (5s poll, rebind via proxy swap / read-only
+  collection switch) and heartbeat what they serve. Retention keeps N and
+  N-1 as before and deletes older gens — or reuses the previous Weaviate
+  collection — only when no live heartbeat reports it (bounded wait, then
+  keep). The writer never reaches into server memory.
+- Full graph+semantic builds are scored before the swap: candidate (shadow
+  collection + new gen) vs serving build, same golden set, same raw hybrid
+  search. MRR drop > `EVAL_GATE_MAX_DROP` with ≥ `EVAL_GATE_MIN_CASES` →
+  refuse (discard both, mark failed, alert). Eval-infrastructure problems
+  skip the gate (recorded in build metadata) rather than block builds.
+- Compose: `indexer` service behind the `indexer` profile; backend
+  `INDEXER_MODE` defaults to embedded. Opt-in because the deployer
+  auto-applies `docker-compose.yml` on push and only (re)deploys `backend`
+  — defaulting to external would ship a queue with no consumer, or an
+  indexer image the deployer never updates.
+
+## Consequences
+- Builds survive backend deploys and stop competing with queries; at most
+  one pointer poll (≤5s) of lag after a swap, during which N-1 still serves.
+- With the gate on, the graph swap waits for the embed (both promote
+  together); a gate refusal costs a full embed but never serves a regression.
+- The baseline is measured live, not read from `quality_score` (hit@10 of the
+  boosted pipeline over an older golden set — not comparable).
+- Two processes load the embedding model. The indexer's image must be
+  redeployed explicitly (auto-deploy only rolls `backend`).
+- An embedded backend and an indexer never write together: the indexer idles
+  while a live embedded heartbeat exists.

@@ -391,12 +391,26 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 )
             connection.commit()
 
+    def get_active_snapshot_id(self) -> str | None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT snapshot_id FROM index_snapshots WHERE is_active = TRUE LIMIT 1")
+                row = cursor.fetchone()
+        return row["snapshot_id"] if row else None
+
     def get_meta(self, key: str) -> str | None:
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT value FROM index_meta_kv WHERE key = %s", (key,))
                 row = cursor.fetchone()
         return row["value"] if row else None
+
+    def get_meta_entry(self, key: str) -> tuple[str, object] | None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT value, updated_at FROM index_meta_kv WHERE key = %s", (key,))
+                row = cursor.fetchone()
+        return (row["value"], row["updated_at"]) if row else None
 
     def set_meta(self, key: str, value: str) -> None:
         with self._connect() as connection:

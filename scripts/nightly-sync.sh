@@ -73,10 +73,41 @@ log "Git pull complete"
 # Step 2: Trigger incremental reindex via API (git diff based, not full rebuild)
 # A rebuild already running is a WAIT, not a failure — _REBUILD_MUTEX
 # serializes builds and answers 409; racing it must not fail the night.
+# INDEXER_MODE=external: the API answers 202 {"job_id": N} and the indexer
+# process runs the ingest. Poll GET /api/index/jobs/N until it is done or
+# failed, then hand the outcome to the same checks as the synchronous path
+# (done -> the job's result; failed -> {"error": ...}).
+json_field() {  # json_field <key> — top-level string/number field from stdin
+    python3 -c 'import json,sys
+try:
+    v = json.load(sys.stdin).get(sys.argv[1])
+except Exception:
+    v = None
+print("" if v is None else (v if isinstance(v, str) else json.dumps(v)))' "$1"
+}
+wait_for_job() {  # wait_for_job <job_id> — prints the final outcome JSON
+    local job_id="$1" deadline=$(( $(date +%s) + 14400 )) job status
+    while [[ $(date +%s) -lt $deadline ]]; do
+        job=$(curl -s --max-time 30 -H "Authorization: Bearer ${API_AUTH_TOKEN:-}" "$API_URL/api/index/jobs/$job_id" 2>&1) || true
+        status=$(echo "$job" | json_field status)
+        case "$status" in
+            done) echo "$job" | json_field result; return 0 ;;
+            failed) echo "$job" | python3 -c 'import json,sys; print(json.dumps({"error": json.load(sys.stdin).get("error") or "job failed"}))'; return 0 ;;
+        esac
+        sleep 60
+    done
+    echo "{\"error\": \"index job $job_id did not finish within 4h\"}"
+}
+
 log "Triggering incremental reindex..."
 MAX_WAITS=10
 for attempt in $(seq 1 "$MAX_WAITS"); do
     RESPONSE=$(curl -s --max-time 14400 -X POST -H "Authorization: Bearer ${API_AUTH_TOKEN:-}" "$API_URL/api/index/ingest" 2>&1) || true
+    JOB_ID=$(echo "$RESPONSE" | json_field job_id)
+    if [[ "$JOB_ID" =~ ^[0-9]+$ ]]; then
+        log "Ingest queued as index job $JOB_ID (external indexer) — waiting for it"
+        RESPONSE=$(wait_for_job "$JOB_ID")
+    fi
     log "Reindex response (attempt $attempt/$MAX_WAITS): $RESPONSE"
 
     if ! echo "$RESPONSE" | grep -qE '"detail"|"error"'; then

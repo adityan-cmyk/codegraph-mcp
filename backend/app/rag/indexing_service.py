@@ -670,7 +670,17 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     from app.core.notifications import notify_build_started
     notify_build_started("graph+semantic", total_symbols=len(snapshot.chunks))
 
-    semantic_started = _start_semantic_rebuild_background(snapshot, force=force)
+    # With the eval gate on (and a shadow-capable semantic backend) the
+    # semantic shadow is built but NOT committed until the candidate has
+    # been scored; the graph swap waits for it too, so both promote together
+    # or not at all. Otherwise: historical behavior (semantic commits on its
+    # own whenever its background embed finishes).
+    deferred: _DeferredSemanticBuild | None = None
+    if _eval_gate_applies():
+        deferred = _start_deferred_semantic_rebuild(snapshot, force=force)
+        semantic_started = deferred is not None
+    else:
+        semantic_started = _start_semantic_rebuild_background(snapshot, force=force)
 
     from app.rag.retrieval.graph import _build_graph_index, _get_gen_state, graph_index
 
@@ -740,6 +750,8 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
         prev_gen = graph_index.serving_gen()
         old_gens = _gens_to_retire(new_graph.list_gens(), new_gen=new_gen, prev_gen=prev_gen)
     except Exception as exc:
+        if deferred is not None:
+            deferred.decide("abort")  # the thread discards the shadow when its embed ends
         _abort_graph_build(new_graph, build_id, exc)
         raise
     finally:
@@ -748,6 +760,22 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
             INDEX_REBUILD_IN_PROGRESS.set(0)
         except Exception:
             logger.debug("non-fatal error swallowed", exc_info=True)
+
+    gate_meta = _gate_skip_metadata(semantic_started)
+    semantic_ready = False
+    if deferred is not None:
+        outcome = deferred.wait_ready()
+        if outcome == "ready":
+            decision = _run_eval_gate(new_graph, deferred.shadow_collection)
+            gate_meta = decision.to_metadata()
+            if decision.refused:
+                deferred.finish("abort")
+                _refuse_promotion(new_graph, build_id, decision)
+                raise EvalGateRefusedError(f"eval gate refused promotion: {decision.reason}")
+            semantic_ready = True
+        else:
+            gate_meta = {"verdict": "skip", "reason": f"no semantic candidate (semantic rebuild {outcome})"}
+            logger.warning("Eval gate SKIPPED: %s", gate_meta["reason"])
 
     old_graph = graph_index.swap(new_graph, build_id=build_id)
     # Persist the serving gen — startup binds to it instead of max(gen).
@@ -775,11 +803,17 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     def _cleanup_old_gens():
         if old_gens:
             try:
-                new_graph.cleanup_gens(old_gens)
-                logger.info(
-                    "Cleaned up graph generations %s (serving gen %d, retained gen %s for rollback)",
-                    old_gens, new_gen, prev_gen,
-                )
+                # never delete a gen a live API process still reports serving
+                # (external indexer: a server lagging the pointer)
+                from app.indexer.retention import wait_until_unserved
+
+                doomed, _ = wait_until_unserved(gens=old_gens)
+                if doomed:
+                    new_graph.cleanup_gens(doomed)
+                    logger.info(
+                        "Cleaned up graph generations %s (serving gen %d, retained gen %s for rollback)",
+                        doomed, new_gen, prev_gen,
+                    )
             except Exception:
                 logger.warning("Failed to clean up old graph generations %s", old_gens, exc_info=True)
         for stale in stale_backends:
@@ -788,16 +822,23 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
 
     threading.Thread(target=_cleanup_old_gens, daemon=True, name=f"graph-cleanup-gen{current_gen}").start()
 
-    if build_id:
-        try:
-            build_registry.complete_build(
-                build_id,
-                chunk_count=len(snapshot.chunks),
-                graph_nodes=new_stats["graph_nodes"],
-                graph_edges=new_stats["graph_edges"],
-            )
-        except Exception:
-            logger.warning("Failed to register build completion", exc_info=True)
+    if semantic_ready:
+        outcome = deferred.finish("commit")
+        if outcome != "committed":
+            logger.error("Semantic shadow commit did not complete (%s) — graph gen %d is live, "
+                         "semantic stays on the previous collection", outcome, new_gen)
+            gate_meta = {**gate_meta, "semantic_commit": outcome}
+
+    # registry row -> active and the active-build pointer, one transaction
+    from app.indexer.pointer import complete_build_and_publish
+
+    complete_build_and_publish(
+        build_id,
+        metadata={"eval_gate": gate_meta},
+        chunk_count=len(snapshot.chunks),
+        graph_nodes=new_stats["graph_nodes"],
+        graph_edges=new_stats["graph_edges"],
+    )
 
     if not semantic_started:
         logger.warning(
@@ -823,6 +864,69 @@ def _gens_to_retire(existing_gens, *, new_gen: int, prev_gen: int | None) -> lis
     explicit list (never "all but mine")."""
     keep = {new_gen} if prev_gen is None else {new_gen, prev_gen}
     return sorted(g for g in existing_gens if g is not None and g not in keep)
+
+
+class EvalGateRefusedError(RuntimeError):
+    """The golden-eval gate refused to promote a full build (MRR dropped by
+    more than EVAL_GATE_MAX_DROP). The candidate gen and shadow collection
+    were discarded; the serving build is untouched. HTTP 422."""
+
+
+def _eval_gate_applies() -> bool:
+    return bool(settings.eval_gate_enabled) and hasattr(semantic_index, "begin_rebuild") \
+        and hasattr(semantic_index, "get_shadow_collection_name")
+
+
+def _gate_skip_metadata(semantic_started: bool) -> dict:
+    if not settings.eval_gate_enabled:
+        reason = "eval gate disabled (EVAL_GATE_ENABLED=false)"
+    elif not hasattr(semantic_index, "get_shadow_collection_name"):
+        reason = "semantic backend has no shadow collections to evaluate"
+    elif not semantic_started:
+        reason = "semantic rebuild already in progress — no candidate collection"
+    else:
+        reason = "not evaluated"
+    return {"verdict": "skip", "reason": reason}
+
+
+def _run_eval_gate(new_graph, shadow_collection: str | None):
+    """Score the candidate (shadow collection + new gen) against the serving
+    build on the same golden set. Any unexpected error is a SKIP (fail-open
+    on eval infrastructure), never a refusal."""
+    from app.rag.reinforcement import eval_gate
+
+    def _ids(matches) -> list[str]:
+        return [m.symbol_id for m in matches]
+
+    def candidate_search(query: str, limit: int) -> list[str]:
+        return _ids(semantic_index.query_chunks(query, limit=limit, collection_name=shadow_collection))
+
+    def baseline_search(query: str, limit: int) -> list[str]:
+        return _ids(semantic_index.query_chunks(query, limit=limit))
+
+    def has_symbol(symbol_id: str) -> bool:
+        return new_graph.has_symbol(symbol_id) and graph_index.has_symbol(symbol_id)
+
+    try:
+        if not shadow_collection:
+            raise RuntimeError("no shadow collection name")
+        return eval_gate.evaluate_promotion(candidate_search, baseline_search, has_symbol)
+    except Exception as exc:
+        logger.warning("Eval gate SKIPPED — unexpected error", exc_info=True)
+        return eval_gate.GateDecision(eval_gate.SKIP, f"eval gate error: {type(exc).__name__}: {exc}"[:300])
+
+
+def _refuse_promotion(new_graph, build_id: str | None, decision) -> None:
+    """Gate said no: record the verdict, discard the candidate gen, mark the
+    build failed and alert. The shadow was already aborted by the caller."""
+    if build_id:
+        try:
+            from app.rag.reinforcement import build_registry
+
+            build_registry.merge_metadata(build_id, {"eval_gate": decision.to_metadata()})
+        except Exception:
+            logger.warning("Failed to record eval-gate verdict on build %s", build_id, exc_info=True)
+    _abort_graph_build(new_graph, build_id, EvalGateRefusedError(f"eval gate refused promotion: {decision.reason}"))
 
 
 def _abort_graph_build(new_graph, build_id: str | None, exc: Exception) -> None:
@@ -969,6 +1073,9 @@ def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> 
                     semantic_index.abort_rebuild()
                 raise
             logger.info("Semantic rebuild committed — new collection is now active")
+            from app.indexer.pointer import publish_active_pointer
+
+            publish_active_pointer()
         else:
             if force:
                 semantic_index.reset_documents()
@@ -1017,6 +1124,124 @@ def _start_semantic_rebuild_background(snapshot: IndexSnapshot, *, force: bool =
     return True
 
 
+class _DeferredSemanticBuild:
+    """Shadow semantic rebuild whose COMMIT waits for a decision (the
+    eval gate). Thread: begin_rebuild -> embed -> ready -> wait for
+    decide("commit"|"abort") -> commit/abort. The in-progress flag stays set
+    until the shadow is committed or discarded, so nothing else can begin a
+    rebuild into (i.e. wipe) the collection under evaluation."""
+
+    def __init__(self, snapshot: IndexSnapshot, *, force: bool) -> None:
+        self._snapshot = snapshot
+        self._force = force
+        self._ready = threading.Event()
+        self._decided = threading.Event()
+        self._done = threading.Event()
+        self._decision: str | None = None
+        self.outcome: str | None = None  # ready|skipped|failed|committed|aborted
+        self.shadow_collection: str | None = None
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True, name="semantic-rebuild-deferred")
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def wait_ready(self) -> str | None:
+        self._ready.wait()
+        return self.outcome
+
+    def decide(self, decision: str) -> None:
+        self._decision = decision
+        self._decided.set()
+
+    def finish(self, decision: str, timeout: float | None = 600) -> str | None:
+        self.decide(decision)
+        self._done.wait(timeout)
+        return self.outcome
+
+    def _run(self) -> None:
+        global _semantic_rebuild_in_progress
+        started = time.time()
+        began = False
+        try:
+            try:
+                from app.core.prom_metrics import INDEX_REBUILD_IN_PROGRESS
+                INDEX_REBUILD_IN_PROGRESS.set(1)
+            except Exception:
+                logger.debug("non-fatal error swallowed", exc_info=True)
+            _wait_for_weaviate_ready()
+            if not self._force and semantic_index.get_stats().get("semantic_documents", 0) > 0:
+                logger.info("Weaviate already has documents and snapshot exists — skipping semantic rebuild")
+                self.outcome = "skipped"
+                return
+            logger.info("Rebuilding semantic index into a shadow (%d chunks) — commit waits for the eval gate",
+                        len(self._snapshot.chunks))
+            semantic_index.begin_rebuild()
+            began = True
+            self.shadow_collection = semantic_index.get_shadow_collection_name()
+            semantic_index.upsert_chunks(self._snapshot.chunks)
+            self.outcome = "ready"
+            self._ready.set()
+            self._decided.wait()
+            if self._decision == "commit":
+                semantic_index.commit_rebuild()
+                began = False
+                self.outcome = "committed"
+                logger.info("Semantic rebuild committed after eval gate — new collection is now active")
+                from app.core.notifications import notify_build_completed
+                notify_build_completed(
+                    "semantic",
+                    graph_nodes=graph_index.get_stats()["graph_nodes"],
+                    graph_edges=graph_index.get_stats()["graph_edges"],
+                    semantic_documents=len(self._snapshot.chunks),
+                    duration_sec=time.time() - started,
+                    trigger="semantic_rebuild",
+                )
+            else:
+                semantic_index.abort_rebuild()
+                began = False
+                self.outcome = "aborted"
+        except BaseException as exc:
+            self.error = exc
+            self.outcome = "failed"
+            if began and hasattr(semantic_index, "abort_rebuild"):
+                try:
+                    semantic_index.abort_rebuild()
+                except Exception:
+                    logger.warning("Failed to abort semantic shadow", exc_info=True)
+            logger.exception("Semantic index rebuild failed")
+            try:
+                from app.core.notifications import notify_build_failed
+                notify_build_failed("semantic", str(exc), trigger="semantic_rebuild")
+            except Exception:
+                logger.warning("Failed to send build-failure notification", exc_info=True)
+        finally:
+            with _semantic_rebuild_lock:
+                _semantic_rebuild_in_progress = False
+            try:
+                from app.core.prom_metrics import INDEX_REBUILD_IN_PROGRESS
+                INDEX_REBUILD_IN_PROGRESS.set(0)
+            except Exception:
+                logger.debug("non-fatal error swallowed", exc_info=True)
+            self._ready.set()
+            self._done.set()
+
+
+def _start_deferred_semantic_rebuild(snapshot: IndexSnapshot, *, force: bool = False) -> _DeferredSemanticBuild | None:
+    global _semantic_rebuild_in_progress
+    with _semantic_rebuild_lock:
+        if _semantic_rebuild_in_progress:
+            logger.warning(
+                "Semantic rebuild already in progress — NOT starting another; this snapshot's "
+                "%d chunks will not be re-embedded by this request", len(snapshot.chunks),
+            )
+            return None
+        _semantic_rebuild_in_progress = True
+    build = _DeferredSemanticBuild(snapshot, force=force)
+    build.start()
+    return build
+
+
 def _semantic_result_fields(started: bool, chunk_count: int) -> dict[str, object]:
     if started:
         return {"semantic_documents": chunk_count, "semantic_status": "rebuild_started"}
@@ -1040,7 +1265,25 @@ class RebuildInProgressError(RuntimeError):
     serving). The API layer maps this to HTTP 409."""
 
 
+class IndexWriteDelegatedError(RuntimeError):
+    """INDEXER_MODE=external and this is not the indexer process: index
+    writes must go through the job queue. Swapping gens in a side process
+    behind the live server emptied every query on 2026-10-19 — the API
+    process must never mutate indexes it does not own."""
+
+
+def _assert_index_writer(action: str) -> None:
+    from app.indexer.role import is_index_writer
+
+    if not is_index_writer():
+        raise IndexWriteDelegatedError(
+            f"{action} refused in this process: INDEXER_MODE=external — index writes run in the "
+            "indexer process (POST the /api/index/* endpoint to enqueue a job)"
+        )
+
+
 def index_rust_repository(repository_path: str | None = None) -> IndexingResult:
+    _assert_index_writer("full rebuild")
     if not _REBUILD_MUTEX.acquire(blocking=False):
         raise RebuildInProgressError("a graph rebuild is already in progress")
     try:
@@ -1146,6 +1389,7 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
 
 
 def replay_indexes_from_storage() -> IndexingResult | None:
+    _assert_index_writer("replay")
     if not _REBUILD_MUTEX.acquire(blocking=False):
         raise RebuildInProgressError("a graph rebuild is already in progress")
     try:
@@ -1159,6 +1403,9 @@ def _replay_indexes_from_storage_locked() -> IndexingResult | None:
     if snapshot is None:
         semantic_index.reset_documents()
         graph_index.reset()
+        from app.indexer.pointer import publish_active_pointer
+
+        publish_active_pointer()  # reset_documents swapped to a fresh collection
         return None
     _warn_if_legacy_edge_snapshot(snapshot)
     graph_stats = _rebuild_graph_and_semantic_parallel(snapshot)
@@ -1189,6 +1436,7 @@ def _warn_if_legacy_edge_snapshot(snapshot: IndexSnapshot) -> None:
 
 
 def reindex_semantic_only() -> IndexingResult | None:
+    _assert_index_writer("semantic rebuild")
     snapshot = index_metadata_store.load_snapshot()
     if snapshot is None:
         return None
@@ -1243,6 +1491,14 @@ def rollback_last_build(reason: str = "quality regression detected") -> dict[str
     previous graph gen has already been cleaned up — "rolling back" to it
     used to bind an empty gen through a closed driver.
     """
+    from app.indexer.role import is_index_writer
+
+    if not is_index_writer():
+        # external mode, API process: the indexer performs the swap and
+        # moves the pointer; this process follows it
+        from app.indexer.jobs import enqueue_index_job
+
+        return {"queued": True, **enqueue_index_job("rollback", {"reason": reason}, requested_by="rollback_last_build")}
     if not _REBUILD_MUTEX.acquire(blocking=False):
         return {"error": "A rebuild is in progress — retry the rollback after it completes"}
     try:
@@ -1336,6 +1592,11 @@ def _rollback_last_build_locked(reason: str) -> dict[str, object]:
             if hasattr(current_backend, 'close'):
                 current_backend.close()
 
+    # the pointer follows the restored build (followers rebind to it)
+    from app.indexer.pointer import publish_active_pointer
+
+    publish_active_pointer(parent.get("build_id"))
+
     logger.warning(
         "Rollback complete: build %s -> parent %s (weaviate=%s)",
         build_id, parent.get("build_id"), restored_col,
@@ -1353,6 +1614,7 @@ def incremental_update_symbols(
     repository_path: str | None = None,
 ) -> IndexingResult:
     """Update only the symbols in modified files without full reindex."""
+    _assert_index_writer("incremental update")
     if not _REBUILD_MUTEX.acquire(blocking=False):
         raise RebuildInProgressError("a graph rebuild is already in progress — retry the incremental sync after it completes")
     try:
@@ -1537,16 +1799,20 @@ def _incremental_update_symbols_locked(
             neo4j_gen=None,
             metadata={"modified_files": len(modified_files), "symbols_updated": len(new_chunks)},
         )
-        if build_id:
-            replaced = sum(1 for c in existing_chunks if c.symbol_id in modified_symbol_ids)
-            build_registry.complete_build(
-                build_id,
-                chunk_count=len(existing_chunks) - replaced + len(new_chunks),
-                graph_nodes=graph_stats["graph_nodes"],
-                graph_edges=graph_stats["graph_edges"],
-            )
     except Exception:
         logger.warning("Failed to register incremental build", exc_info=True)
+        build_id = None
+    # same gen/collection, new build + version: followers drop cached graph
+    # answers computed before this sync
+    from app.indexer.pointer import complete_build_and_publish
+
+    replaced = sum(1 for c in existing_chunks if c.symbol_id in modified_symbol_ids)
+    complete_build_and_publish(
+        build_id,
+        chunk_count=len(existing_chunks) - replaced + len(new_chunks),
+        graph_nodes=graph_stats["graph_nodes"],
+        graph_edges=graph_stats["graph_edges"],
+    )
 
     return IndexingResult(
         symbols_indexed=len(all_chunks),

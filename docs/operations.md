@@ -5,6 +5,7 @@ Runbooks, internals, and day-to-day operation of the codegraph-mcp stack.
 ## Contents
 - [Reinforcement learning system](#reinforcement-learning-system) — feedback loop, decision-model gate, builds
 - [Codebase indexing](#codebase-indexing) — pipeline, SCIP refinement, edge provenance, incremental ingest
+- [Indexer process](#indexer-process-indexer_mode) — external index writer, job queue, active-build pointer, eval gate
 - [API endpoints](#api-endpoints)
 - [Data safety & recovery](#data-safety--recovery)
 - [Infrastructure](#infrastructure) — logging, health, timeouts, ADRs
@@ -165,6 +166,34 @@ Every graph+semantic rebuild is registered in the build registry:
   nodes never leak into answers: every Cypher query filters on the serving
   gen, and edges only ever join nodes of the same gen.
 
+### Golden-eval gate before promotion
+
+A full graph+semantic build (`POST /api/index/repository`, replay that
+re-embeds) is **not swapped in until it has been scored**. The semantic shadow
+collection is embedded but not committed, the new Neo4j gen is built but not
+swapped; then both the candidate (shadow + new gen) and the serving build are
+scored on the same golden set with the same raw hybrid search
+(`app/rag/reinforcement/eval_gate.py`):
+
+- MRR drop > `EVAL_GATE_MAX_DROP` (0.03 absolute) with ≥ `EVAL_GATE_MIN_CASES`
+  (20) pairs → **refused**: shadow aborted, candidate gen deleted, registry row
+  `failed` with the reason, `notify_build_failed` email, HTTP 422 (embedded) /
+  job `failed` (external). The serving build is untouched.
+- Otherwise → graph swap + shadow commit + registry/pointer update together.
+- Golden set too small, golden set unreadable, eval exception, or >20% search
+  errors on either side → **skipped** (fail-open on eval infrastructure); the
+  build proceeds.
+
+Every `both` build records the verdict in `build_registry.metadata.eval_gate`
+(`verdict`, `reason`, candidate/baseline MRR, case count). The baseline is
+measured live rather than read from the active build's `quality_score`: that
+score is hit@10 of the full agent pipeline (boosts, expansions) over an older
+golden set — a different metric and population. Trade-off: with the gate on,
+the graph swap waits for the embed (~100 min) so both promote together;
+`EVAL_GATE_ENABLED=false` restores the old timing (graph swaps when built,
+semantic commits on its own). Semantic-only rebuilds (reinforcement
+auto-build) and incremental ingest are not gated.
+
 ### Zero-Downtime Rebuilds
 
 Both Weaviate and Neo4j support zero-downtime rebuilds:
@@ -280,11 +309,22 @@ curl -s http://localhost:8000/api/index/stats | python3 -m json.tool
 
 ### Startup behavior
 
+Serving state is resolved **active-build pointer first** (Postgres
+`active_build`), then the mirrors — the Neo4j `(:IndexMeta)` marker and the
+`index_meta_kv` collection row. A mirror wins only if it disagrees with the
+pointer *and* was written clearly later (an image predating the pointer — e.g.
+an auto-deploy rollback to `last-good` — swapped last); a pointer gen with no
+nodes is ignored.
+
 `INDEX_REPLAY_ON_STARTUP=false` (recommended): the backend resumes the persistent Neo4j generation and the active Weaviate collection at import time — restarts are instant and add no rebuild. The replay (`POST /api/index/replay`) re-derives everything into a fresh gen/collection (~100 min) and is only needed after wiping Weaviate or Neo4j; running it on every restart cycled generations needlessly (gen 9 → 14 in a day of deploys) and kept the deployer deferring behind embedding.
 
 ### Rebuild concurrency
 
 Full rebuilds, replays, and incremental syncs share a mutex — a second request while one runs returns HTTP 409 (`RebuildInProgressError`). Concurrent rebuilds corrupted each other live on 2026-10-06: build A's post-swap generation cleanup deleted build B's in-flight Neo4j nodes, leaving a half-built graph serving queries until a clean rebuild restored it.
+
+With `INDEXER_MODE=external` the queue serializes jobs instead: requests
+return 202 and run one at a time in the indexer (identical queued requests are
+deduplicated).
 
 ### Manual re-index
 
@@ -303,6 +343,106 @@ curl -X POST http://localhost:8000/api/index/semantic/rebuild
 ---
 
 
+## Indexer process (`INDEXER_MODE`)
+
+By default (`INDEXER_MODE=embedded`) the backend process serves REST + MCP
+**and** writes the indexes: full rebuilds, incremental ingest, replay,
+rollback and the reinforcement agent all run in it. A 100-minute embed then
+competes with query latency for CPU/RAM, and a deploy restart kills the build.
+`INDEXER_MODE=external` moves every write into a dedicated process,
+`python -m app.indexer` (compose service `indexer`, same image):
+
+```
+            ┌──────────── backend (API + MCP) ────────────┐
+POST /api/index/* ──▶ INSERT index_jobs ──▶ 202 {job_id}    │
+GET  /api/index/jobs/{id}                                   │
+pointer follower (every 5s): SELECT active_build ──▶ rebind │
+   graph proxy gen / Weaviate collection; heartbeat row     │
+            └──────────────────────┬────────────────────────┘
+                                   │ Postgres: index_jobs, active_build,
+                                   │           index_serving_heartbeat
+            ┌──────────── indexer ─┴──────────────────────────┐
+  advisory lock (single writer) · startup replay · reinforcement agent
+  job loop: claim (FOR UPDATE SKIP LOCKED) → build/ingest/replay/rollback
+  swap locally → write active_build (same txn as build_registry) → retention
+            └──────────────────────────────────────────────────┘
+```
+
+**Why this is safe when "a side process swapping gens" was not (2026-10-19).**
+That incident was a second process swapping *its own* proxy and then deleting
+the gen the live server was still reading. Now:
+
+1. **The server follows, the indexer never touches server memory.** The
+   single `active_build` row (build_id, neo4j_gen, weaviate_collection,
+   snapshot_id, version) is the source of truth, written in one statement —
+   inside the `build_registry.complete_build` transaction for full builds — and
+   after rollbacks. Each API process re-reads it every
+   `INDEX_POINTER_POLL_SECONDS` (one indexed single-row SELECT), rebinds via
+   `GraphIndexProxy.swap` (the previous backend stays open for in-flight
+   queries) and `follow_collection` (read-only), and refuses a pointer gen with
+   no nodes or a missing collection. A version bump alone (incremental ingest)
+   drops cached graph answers.
+2. **Retention waits for the servers.** Each API process upserts a heartbeat
+   (`index_serving_heartbeat`: process, mode, serving gen, serving collection).
+   The writer still keeps N and N-1 (`_gens_to_retire`), and before deleting
+   anything older — or reusing the previous Weaviate collection as the next
+   shadow — waits until no heartbeat younger than `INDEX_HEARTBEAT_TTL_SECONDS`
+   reports it, up to `INDEX_RETIRE_WAIT_SECONDS`. Still served after that → the
+   gen is kept (retried by the next build) and a shadow rebuild is refused.
+   Unreadable heartbeats count as "served". Servers move within one poll of the
+   swap and N-1 is retained anyway, so in practice nothing waits.
+3. **One writer.** The indexer holds a session-level Postgres advisory lock for
+   its lifetime (a second indexer waits), refuses to start unless
+   `INDEXER_MODE=external`, and idles while any live API heartbeat says
+   `embedded` (two writers corrupt each other — 2026-10-06). In external mode
+   the API process cannot write: `index_rust_repository`, `replay…`,
+   `reindex_semantic_only` and `incremental_update_symbols` raise
+   `IndexWriteDelegatedError` there, and `rollback_last_build` (also behind
+   `POST /api/feedback/build/rollback`) enqueues a `rollback` job instead.
+
+**Jobs** (`index_jobs`: id, kind, args, status `queued|running|done|failed`,
+timestamps, result, error): `full_rebuild`, `semantic_rebuild`,
+`incremental_ingest`, `replay`, `rollback`. A job still `running` when the
+indexer starts is marked `failed` ("indexer restarted…") — never silently
+retried. The 202 body carries `indexer_alive` (from the indexer's heartbeat),
+so a queue nobody consumes is visible.
+
+**Enable (opt-in; the compose default stays embedded):**
+
+```bash
+# .env
+INDEXER_MODE=external
+COMPOSE_PROFILES=indexer
+# then
+docker compose up -d --no-build indexer backend
+docker logs -f oncall-indexer      # "Index writer lock acquired", "Indexer job loop started"
+curl -s -H "Authorization: Bearer $API_AUTH_TOKEN" -X POST localhost:8000/api/index/ingest
+#   -> 202 {"job_id": 1, ..., "indexer_alive": true}
+curl -s -H "Authorization: Bearer $API_AUTH_TOKEN" localhost:8000/api/index/jobs/1
+```
+
+Migration notes:
+- Deploy the image first in embedded mode: the new code creates the tables and
+  seeds `active_build` from the mirrors on start, and every swap writes it.
+  Only then flip both switches together. Rolling back = unset both and
+  `docker compose up -d backend && docker compose stop indexer`.
+- Don't flip mid-build (wait for `/api/index/progress` to be idle): the
+  embedded backend's in-flight build dies with its restart, and the indexer
+  will not start writing while an embedded backend heartbeat is live anyway.
+- `INDEX_REPLAY_ON_STARTUP` / `INDEX_ON_STARTUP` now apply to the indexer; the
+  external-mode backend ignores them.
+- `scripts/nightly-sync.sh` handles both modes (202 → polls the job).
+  `auto-deploy.sh` still deploys only `backend`: in external mode a backend
+  deploy no longer interrupts builds, but the indexer keeps its image until
+  `BACKEND_IMAGE=<tested id> docker compose up -d --no-build indexer` (do it
+  when `GET /api/index/progress` shows no build). Its log-based "indexing in
+  progress" guard reads `oncall-backend` only.
+- Memory: both containers load the embedding model (~0.5 GB each); the
+  backend's 3G limit can drop once it no longer embeds.
+
+---
+
+
 ## API Endpoints
 
 ### Indexing
@@ -314,6 +454,7 @@ curl -X POST http://localhost:8000/api/index/semantic/rebuild
 - `POST /api/index/semantic/rebuild` — Rebuild semantic index only
 - `POST /api/index/ingest` — Incremental git-diff ingest (changed files + dependents)
 - `GET /api/index/ingest/status` — Check last indexed commit vs HEAD
+- `GET /api/index/jobs/{job_id}` — Index job status/result (`INDEXER_MODE=external`: `repository`, `replay`, `semantic/rebuild`, `ingest` answer **202** `{job_id, status_url, indexer_alive}` instead of running inline; `POST /api/feedback/build/rollback` answers `{queued: true, job_id}`)
 
 ### Graph (read-only REST)
 - `GET /api/graph/blast-radius/{symbol_id}` — Blast radius query
@@ -390,6 +531,7 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 - Reranking refresh strategy (incremental at 5, full rebuild at 10)
 - Quality gating for AI feedback (score > 0.5 threshold)
 - Hash-pinned dependencies
+- External index writer + active-build pointer + pre-swap eval gate (ADR-006)
 
 ---
 
@@ -425,6 +567,14 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `OFFSITE_BACKUP_ENABLED` | `false` | Rsync the nightly dump off-host after the restore test passes |
 | `OFFSITE_BACKUP_TARGET` | — | rsync-compatible destination (`host:/path`) when off-site backups are enabled |
 | `EMBED_MODEL_REVISION` | `a5beb1e3…` (image build arg) | Hub commit of `BAAI/bge-base-en-v1.5` preloaded and loaded at runtime — change only with a rebuild + re-index |
+| `INDEXER_MODE` | `embedded` | `embedded`: the API process writes indexes (historical). `external`: only `python -m app.indexer` writes; the API enqueues jobs and follows the active-build pointer |
+| `INDEX_POINTER_POLL_SECONDS` | `5` | API: active-build pointer re-read + heartbeat interval |
+| `INDEX_HEARTBEAT_TTL_SECONDS` | `60` | Heartbeats older than this are ignored (dead processes) |
+| `INDEX_RETIRE_WAIT_SECONDS` | `300` | Writer: max wait for servers to move off a gen/collection before skipping its deletion |
+| `INDEXER_JOB_POLL_SECONDS` | `2` | Indexer: idle job-queue poll interval |
+| `EVAL_GATE_ENABLED` | `true` | Golden-eval gate before promoting a full build (see "Golden-eval gate") |
+| `EVAL_GATE_MAX_DROP` | `0.03` | Max absolute MRR drop candidate vs serving before the swap is refused |
+| `EVAL_GATE_MIN_CASES` | `20` | Smaller golden set → gate skipped (recorded), build proceeds |
 | `RUST_IMAGE` (scripts) | `rust:1.100.1-bookworm` | Toolchain image for `generate-scip.sh` / `semver-checks.sh` |
 | `SEMVER_CHECKS_VERSION` (scripts) | `0.52.0` | cargo-semver-checks version; must support `RUST_IMAGE`'s rustdoc JSON format |
 

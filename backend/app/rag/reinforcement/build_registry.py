@@ -141,11 +141,30 @@ def complete_build(
     chunk_count: int = 0,
     graph_nodes: int = 0,
     graph_edges: int = 0,
+    pointer=None,
+    metadata: dict | None = None,
 ) -> None:
-    """Mark a build as completed and active."""
+    """Mark a build as completed and active.
+
+    `pointer` (an ActiveBuildPointer) is written to the active_build table in
+    the SAME transaction — the registry's active row and the serving pointer
+    can never disagree. `metadata` is merged into the row's metadata."""
     _ensure_schema()
     with _connect() as conn:
         with conn.cursor() as cur:
+            if metadata:
+                cur.execute(
+                    "UPDATE build_registry SET metadata = metadata || %s::jsonb WHERE build_id = %s",
+                    (json.dumps(metadata, default=str), build_id),
+                )
+            if pointer is not None:
+                from app.core.repositories.postgres_index_control_repository import (
+                    ensure_control_schema,
+                    upsert_pointer,
+                )
+
+                ensure_control_schema(cur)
+                upsert_pointer(cur, pointer)
             cur.execute(
                 """
                 UPDATE build_registry SET
@@ -182,6 +201,18 @@ def fail_build(build_id: str, reason: str) -> None:
             )
         conn.commit()
     logger.warning("Build %s marked failed: %s", build_id, reason[:200])
+
+
+def merge_metadata(build_id: str, patch: dict) -> None:
+    """Merge keys into a build's metadata (e.g. the eval-gate verdict)."""
+    _ensure_schema()
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE build_registry SET metadata = metadata || %s::jsonb WHERE build_id = %s",
+                (json.dumps(patch, default=str), build_id),
+            )
+        conn.commit()
 
 
 def get_active_build() -> dict | None:

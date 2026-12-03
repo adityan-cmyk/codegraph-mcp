@@ -11,16 +11,26 @@ tracked per build and drift between builds is visible.
 """
 
 import logging
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
 _INTERNAL_QUERY_PREFIXES = ("_", "test ")
 
 
-def build_golden_set() -> list[dict[str, str]]:
-    """(query, symbol) pairs with +1 feedback, filtered and deduped."""
+def build_golden_set(has_symbol: Callable[[str], bool] | None = None) -> list[dict[str, str]]:
+    """(query, symbol) pairs with +1 feedback, filtered and deduped.
+
+    `has_symbol` decides which labels are still fair (default: the serving
+    graph). The pre-swap eval gate passes "present in BOTH the serving and
+    the candidate graph" so neither side is charged for a symbol the other
+    one cannot contain."""
     from app.rag.reinforcement import feedback_store
-    from app.rag.retrieval.graph import graph_index
+
+    if has_symbol is None:
+        from app.rag.retrieval.graph import graph_index
+
+        has_symbol = graph_index.has_symbol
 
     pairs: dict[tuple[str, str], dict[str, str]] = {}
     with feedback_store._connect() as conn:
@@ -36,7 +46,7 @@ def build_golden_set() -> list[dict[str, str]]:
             continue
         if feedback_store.is_pseudo_symbol(symbol):
             continue
-        if not graph_index.has_symbol(symbol):
+        if not has_symbol(symbol):
             continue  # renamed or deleted since — not a fair label
         pairs.setdefault((query, symbol), {"query": query, "symbol_id": symbol, "provenance": "feedback_plus_one"})
 
@@ -46,35 +56,43 @@ def build_golden_set() -> list[dict[str, str]]:
     from app.rag.reinforcement.curated_queries import CURATED_GOLDEN_PAIRS
 
     for pair in CURATED_GOLDEN_PAIRS:
-        if graph_index.has_symbol(pair["symbol_id"]):
+        if has_symbol(pair["symbol_id"]):
             pairs.setdefault((pair["query"], pair["symbol_id"]),
                              {"query": pair["query"], "symbol_id": pair["symbol_id"], "provenance": "curated"})
     return list(pairs.values())
 
 
-def run_eval(top_k: int = 10, limit: int = 200) -> dict[str, object]:
-    """Replay golden queries through the live search pipeline and score."""
+SearchFn = Callable[[str, int], list[str]]
+
+
+def _live_pipeline_search(query: str, limit: int) -> list[str]:
+    """The full agent-facing pipeline (boosts, expansions, graph fallback)."""
     from app.mcp.tools.graph_read_tools import semantic_search
 
-    golden = build_golden_set()[:limit]
-    if not golden:
-        return {"error": "golden set is empty — no verified (query, symbol) pairs yet"}
+    result = semantic_search(query, limit=limit)
+    return [m.get("symbol_id") for m in (result.get("results") or [])]
 
+
+def score_golden(golden: list[dict[str, str]], search_fn: SearchFn, top_k: int = 10) -> dict[str, object]:
+    """hit@5 / hit@10 / MRR (+ per-provenance) of `search_fn` over `golden`.
+    A query whose search raises counts as a miss and in `search_errors` — the
+    eval gate treats many errors as an infra problem, not a quality drop."""
     hits5 = 0
     hits10 = 0
     mrr_sum = 0.0
+    errors = 0
     misses: list[dict[str, str]] = []
     _last_rank_by_query: dict[str, dict[str, int]] = {}
     for item in golden:
         try:
-            result = semantic_search(item["query"], limit=top_k)
+            ranked = search_fn(item["query"], top_k)
         except Exception as exc:
+            errors += 1
             logger.warning("golden eval: search failed for %r: %s", item["query"], exc)
             continue
-        matches = result.get("results") or []
         rank = 0
-        for idx, match in enumerate(matches[:top_k], start=1):
-            if match.get("symbol_id") == item["symbol_id"]:
+        for idx, symbol_id in enumerate(ranked[:top_k], start=1):
+            if symbol_id == item["symbol_id"]:
                 rank = idx
                 break
         _last_rank_by_query.setdefault(item["query"], {})[item["symbol_id"]] = rank
@@ -87,13 +105,14 @@ def run_eval(top_k: int = 10, limit: int = 200) -> dict[str, object]:
             misses.append({"query": item["query"], "expected": item["symbol_id"]})
 
     n = len(golden)
-    score = {
+    score: dict[str, object] = {
         "golden_pairs": n,
         "hit_at_5": round(hits5 / n, 4),
         "hit_at_10": round(hits10 / n, 4),
         "mrr": round(mrr_sum / n, 4),
         "misses": misses[:20],
         "miss_count": len(misses),
+        "search_errors": errors,
     }
 
     # per-provenance metrics: the feedback subset can only contain the
@@ -122,6 +141,18 @@ def run_eval(top_k: int = 10, limit: int = 200) -> dict[str, object]:
             "mrr": round(p_mrr / pn, 4),
         }
     score["by_provenance"] = prov_metrics
+    return score
+
+
+def run_eval(top_k: int = 10, limit: int = 200) -> dict[str, object]:
+    """Replay golden queries through the live search pipeline, score, and
+    record hit@10 as the active build's quality_score."""
+    golden = build_golden_set()[:limit]
+    if not golden:
+        return {"error": "golden set is empty — no verified (query, symbol) pairs yet"}
+
+    score = score_golden(golden, _live_pipeline_search, top_k=top_k)
+    n = len(golden)
 
     try:
         from app.rag.reinforcement import build_registry

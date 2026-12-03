@@ -33,6 +33,28 @@ class Settings(BaseSettings):
     graph_index_backend: str = "memory"
     index_replay_on_startup: bool = True
     index_on_startup: bool = False
+    # Who writes the indexes (docs/operations.md "Indexer process").
+    # embedded: the API process builds/ingests/replays/rolls back in-process
+    #           (historical behavior; local dev, tests, single-container deploys).
+    # external: a separate `python -m app.indexer` process is the only writer;
+    #           the API enqueues index_jobs and follows the active_build pointer.
+    indexer_mode: Literal["embedded", "external"] = "embedded"
+    # API process: how often to re-read the active_build pointer (external
+    # mode rebinds graph gen / Weaviate collection when it changes) and
+    # heartbeat its serving gen/collection.
+    index_pointer_poll_seconds: float = 5.0
+    # A serving-process heartbeat older than this is ignored by retention.
+    index_heartbeat_ttl_seconds: int = 60
+    # Retention: how long the writer waits for live servers to move off a
+    # gen/collection before giving up on deleting it (it is then kept and
+    # retried by the next build — never deleted while reported as served).
+    index_retire_wait_seconds: int = 300
+    # Indexer process: idle poll interval of the job loop.
+    indexer_job_poll_seconds: float = 2.0
+    # Golden-eval gate before promoting a full graph+semantic build.
+    eval_gate_enabled: bool = True
+    eval_gate_max_drop: float = 0.03
+    eval_gate_min_cases: int = 20
     codebase_root_path: str | None = None
     indexing_allowed_roots: list[str] = Field(default_factory=lambda: [str(ROOT_DIR)])
     redis_url: str = "redis://localhost:6379/0"

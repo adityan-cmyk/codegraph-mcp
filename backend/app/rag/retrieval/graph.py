@@ -448,13 +448,30 @@ def _build_graph_index(gen: int = 0):
     return InMemoryGraphIndex()
 
 
-def _probe_gens() -> tuple[int | None, int]:
-    """One Neo4j probe: (active-gen marker or None, max Symbol gen or 0).
+def _gen_has_nodes(session, gen) -> bool:
+    return session.run("MATCH (n:Symbol {gen: $gen}) RETURN n.id AS id LIMIT 1", gen=gen).single() is not None
 
-    The marker is written at swap time (set_active_gen). It is ignored when
-    its gen has no nodes left (manual cleanup) so we never bind to nothing.
-    Always closes the probe driver — the old probe leaked it on failure."""
+
+def _probe_gens(pointer_gen: int | None = None) -> tuple[int | None, int]:
+    """One Neo4j probe: (serving gen or None, max Symbol gen or 0).
+
+    Serving gen = the active-build pointer's gen (Postgres, passed in) when
+    it still has nodes, else the (:IndexMeta) marker written at swap time
+    (set_active_gen) — unless the marker was written clearly AFTER the
+    pointer (an image predating the pointer swapped last). Either is ignored
+    when its gen has no nodes left (manual cleanup) so we never bind to
+    nothing. Always closes the probe driver — the old probe leaked it on
+    failure."""
+    from datetime import UTC, datetime
+
     from app.rag.retrieval.neo4j_graph import Neo4jGraphIndex
+
+    pointer = None
+    if pointer_gen is None:
+        from app.indexer.pointer import read_pointer_safe
+
+        pointer = read_pointer_safe()
+        pointer_gen = pointer.neo4j_gen if pointer else None
 
     probe = Neo4jGraphIndex(
         uri=settings.neo4j_uri,
@@ -465,17 +482,28 @@ def _probe_gens() -> tuple[int | None, int]:
     try:
         with probe._get_driver().session() as session:
             record = session.run(
-                "OPTIONAL MATCH (m:IndexMeta {key: 'graph'}) RETURN m.active_gen AS active_gen"
+                "OPTIONAL MATCH (m:IndexMeta {key: 'graph'}) RETURN m.active_gen AS active_gen, m.updated_at AS updated_at"
             ).single()
-            active = record["active_gen"] if record else None
-            if active is not None:
-                present = session.run(
-                    "MATCH (n:Symbol {gen: $gen}) RETURN n.id AS id LIMIT 1", gen=active
-                ).single()
-                if present is None:
-                    active = None
+            marker = record["active_gen"] if record else None
+            marker_at = record["updated_at"] if record else None
+            if marker is not None and not _gen_has_nodes(session, marker):
+                marker = None
+            if pointer_gen is not None and not _gen_has_nodes(session, pointer_gen):
+                import logging
+
+                logging.getLogger(__name__).error(
+                    "Active-build pointer gen %s has no nodes — falling back to the IndexMeta marker", pointer_gen
+                )
+                pointer_gen = None
             record = session.run("MATCH (n:Symbol) RETURN max(n.gen) AS max_gen").single()
             max_gen = record["max_gen"] if record and record["max_gen"] is not None else 0
+        from app.indexer.pointer import choose_startup_value
+
+        active = choose_startup_value(
+            pointer_gen, pointer.updated_at if pointer else None,
+            marker, datetime.fromtimestamp(marker_at / 1000, UTC) if isinstance(marker_at, (int, float)) else None,
+            what="neo4j_gen",
+        )
         return active, max_gen
     finally:
         probe.close()
@@ -484,9 +512,10 @@ def _probe_gens() -> tuple[int | None, int]:
 def _get_gen_state(attempts: int = 30, delay: float = 2.0) -> tuple[int, int]:
     """(serving gen, max existing gen). Raises after `attempts` failures.
 
-    Serving gen = the persisted active marker; max(gen) only when no marker
-    exists (graphs built before the marker). Binding to max(gen) after a
-    restart mid-build served a half-built generation."""
+    Serving gen = the active-build pointer / persisted marker (see
+    _probe_gens); max(gen) only when neither exists (graphs built before the
+    marker). Binding to max(gen) after a restart mid-build served a
+    half-built generation."""
     if settings.graph_index_backend != "neo4j":
         return 0, 0
 
@@ -500,7 +529,7 @@ def _get_gen_state(attempts: int = 30, delay: float = 2.0) -> tuple[int, int]:
             active, max_gen = _probe_gens()
             if active is None:
                 if max_gen:
-                    logger.warning("No active-gen marker in Neo4j — falling back to max(gen)=%d", max_gen)
+                    logger.warning("No active-build pointer or active-gen marker — falling back to max(gen)=%d", max_gen)
                 return max_gen, max_gen
             return active, max(active, max_gen)
         except Exception as exc:

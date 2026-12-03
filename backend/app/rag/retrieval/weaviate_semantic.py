@@ -113,6 +113,28 @@ class WeaviateSemanticIndex:
         except Exception:
             logger.warning("Could not persist active collection '%s'", name, exc_info=True)
 
+    def _load_startup_collection(self) -> str | None:
+        """active_build pointer first; the index_meta_kv mirror only when the
+        pointer is absent or the mirror was clearly written later (an image
+        without the pointer swapped last)."""
+        from app.indexer.pointer import choose_startup_value, read_pointer_safe
+
+        pointer = read_pointer_safe()
+        mirror_value, mirror_at = None, None
+        try:
+            from app.core.index_store import index_metadata_store
+
+            entry = index_metadata_store.get_meta_entry(_ACTIVE_COLLECTION_META_KEY)
+            if entry:
+                mirror_value, mirror_at = entry
+        except Exception:
+            logger.warning("Could not read persisted active collection", exc_info=True)
+        return choose_startup_value(
+            pointer.weaviate_collection if pointer else None,
+            pointer.updated_at if pointer else None,
+            mirror_value, mirror_at, what="weaviate_collection",
+        )
+
     def _detect_active_collection(self) -> str:
         try:
             client = self._get_client()
@@ -120,7 +142,7 @@ class WeaviateSemanticIndex:
             # The pointer persisted at swap time wins. The count heuristic
             # below is only a fallback for stores predating it — it picked a
             # half-built shadow that happened to hold more objects.
-            persisted = self._load_persisted_active_collection()
+            persisted = self._load_startup_collection()
             if persisted and persisted in collections:
                 return persisted
             if persisted:
@@ -171,12 +193,48 @@ class WeaviateSemanticIndex:
 
     # ---- zero-downtime rebuild ----
 
+    def next_shadow_collection_name(self) -> str:
+        return "CodeChunkB" if self._active_collection == "CodeChunk" else "CodeChunk"
+
+    def get_shadow_collection_name(self) -> str | None:
+        return self._shadow_collection
+
+    def follow_collection(self, name: str) -> bool:
+        """Serve reads from `name` because the active-build pointer says so
+        (API process, INDEXER_MODE=external). Read-only: persists nothing,
+        creates nothing. Refuses a collection that does not exist."""
+        try:
+            if name not in self._get_client().collections.list_all():
+                logger.error("Active-build pointer names collection '%s' but it does not exist — not following", name)
+                return False
+        except Exception:
+            logger.warning("Could not list collections — not following '%s' yet", name, exc_info=True)
+            return False
+        with self._lock:
+            old = self._active_collection
+            self._active_collection = name
+            self._collection_history = []  # the writer owns rollback
+            if hasattr(self, '_collection_cache'):
+                self._collection_cache.pop(old, None)
+        logger.warning("Following active-build pointer: collection '%s' -> '%s'", old, name)
+        return True
+
     def begin_rebuild(self) -> None:
         """Create a shadow collection so reads keep hitting the old one.
 
         Retention: the shadow name IS the previous build's collection (the two
         names alternate), so the previous collection — the rollback target —
-        survives until exactly this point: the NEXT rebuild's begin."""
+        survives until exactly this point: the NEXT rebuild's begin. Refused
+        while a live API process still reports serving that collection
+        (external indexer: a server that has not followed the pointer yet)."""
+        from app.indexer.retention import wait_until_unserved
+
+        _gens, unserved = wait_until_unserved(collection=self.next_shadow_collection_name())
+        if not unserved:
+            raise RuntimeError(
+                f"collection '{self.next_shadow_collection_name()}' is still served by a live API process — "
+                "refusing to wipe it for a shadow rebuild"
+            )
         with self._lock:
             shadow_name = "CodeChunkB" if self._active_collection == "CodeChunk" else "CodeChunk"
             # about to be wiped — no longer a rollback target
@@ -364,8 +422,10 @@ class WeaviateSemanticIndex:
 
     # ---- reads (always hit active collection) ----
 
-    def query_chunks(self, query: str, limit: int = 5) -> list[SemanticMatch]:
-        collection = self._get_client().collections.get(self._active_collection)
+    def query_chunks(self, query: str, limit: int = 5, collection_name: str | None = None) -> list[SemanticMatch]:
+        """Hybrid search on the active collection — or on `collection_name`
+        (the pre-swap eval gate scores the shadow before it is promoted)."""
+        collection = self._get_client().collections.get(collection_name or self._active_collection)
         query_vec = embed_text(query)
 
         response = collection.query.hybrid(

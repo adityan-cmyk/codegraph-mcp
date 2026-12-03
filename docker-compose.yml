@@ -1,3 +1,40 @@
+# Shared by backend and indexer (same image, same backends) — one list so
+# the two processes can never disagree on where the indexes live.
+x-backend-environment: &backend-environment
+  # Fail closed: unset auth tokens refuse to start unless explicitly local.
+  ENVIRONMENT: ${ENVIRONMENT:-production}
+  SCIP_REFINE_ENABLED: "${SCIP_REFINE_ENABLED:-false}"
+  SCIP_INDEX_PATH: "/scip-data/index.scip"
+  SCIP_INDEX_DIR: "/scip-data"
+  CODEGRAPH_LANGUAGES: "${CODEGRAPH_LANGUAGES:-rust}"
+  CODEGRAPH_SCIP_LANGUAGES: "${CODEGRAPH_SCIP_LANGUAGES:-}"
+  INDEX_METADATA_BACKEND: postgres
+  CLIENT_TOKENS_BACKEND: postgres
+  SEMANTIC_INDEX_BACKEND: weaviate
+  GRAPH_INDEX_BACKEND: neo4j
+  POSTGRES_DSN: postgresql://${POSTGRES_USER:-oncall}:${POSTGRES_PASSWORD}@postgres:5432/oncall
+  REDIS_URL: redis://redis:6379/0
+  WEAVIATE_URL: http://weaviate:8080
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_USERNAME: neo4j
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+  CODEBASE_ROOT_PATH: /repos/codebase
+  INDEXING_ALLOWED_ROOTS: '["/repos/codebase"]'
+  INDEX_ON_STARTUP: "false"
+  TRUSTED_HOSTS: ${TRUSTED_HOSTS}
+  # Peers allowed to assert X-Forwarded-For (the Funnel hop). Set to this
+  # project network's gateway: docker network inspect <project>_default
+  TRUSTED_PROXY_CIDRS: '${TRUSTED_PROXY_CIDRS:-["127.0.0.0/8","::1/128","172.17.0.1/32"]}'
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
+  MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-}
+  SMTP_TO: ${SMTP_TO:-[]}
+  SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+
 services:
   postgres:
     image: postgres:16
@@ -147,45 +184,65 @@ services:
       - ./logs:/app/logs
       - ./backups:/backups:ro
     environment:
-      # Fail closed: unset auth tokens refuse to start unless explicitly local.
-      ENVIRONMENT: ${ENVIRONMENT:-production}
-      SCIP_REFINE_ENABLED: "${SCIP_REFINE_ENABLED:-false}"
-      SCIP_INDEX_PATH: "/scip-data/index.scip"
-      SCIP_INDEX_DIR: "/scip-data"
-      CODEGRAPH_LANGUAGES: "${CODEGRAPH_LANGUAGES:-rust}"
-      CODEGRAPH_SCIP_LANGUAGES: "${CODEGRAPH_SCIP_LANGUAGES:-}"
-      INDEX_METADATA_BACKEND: postgres
-      CLIENT_TOKENS_BACKEND: postgres
-      SEMANTIC_INDEX_BACKEND: weaviate
-      GRAPH_INDEX_BACKEND: neo4j
-      POSTGRES_DSN: postgresql://${POSTGRES_USER:-oncall}:${POSTGRES_PASSWORD}@postgres:5432/oncall
-      REDIS_URL: redis://redis:6379/0
-      WEAVIATE_URL: http://weaviate:8080
-      NEO4J_URI: bolt://neo4j:7687
-      NEO4J_USERNAME: neo4j
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD}
-      CODEBASE_ROOT_PATH: /repos/codebase
-      INDEXING_ALLOWED_ROOTS: '["/repos/codebase"]'
-      INDEX_ON_STARTUP: "false"
-      TRUSTED_HOSTS: ${TRUSTED_HOSTS}
-      # Peers allowed to assert X-Forwarded-For (the Funnel hop). Set to this
-      # project network's gateway: docker network inspect <project>_default
-      TRUSTED_PROXY_CIDRS: '${TRUSTED_PROXY_CIDRS:-["127.0.0.0/8","::1/128","172.17.0.1/32"]}'
-      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
-      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-}
-      SMTP_TO: ${SMTP_TO:-[]}
-      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      <<: *backend-environment
+      # embedded (default): this container also builds/ingests/replays.
+      # external: writes run in the `indexer` service (profile "indexer");
+      # this container serves and follows the active-build pointer.
+      # Switch both together — see docs/operations.md "Indexer process".
+      INDEXER_MODE: ${INDEXER_MODE:-embedded}
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 120s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 3G
+
+  # Dedicated index writer (INDEXER_MODE=external). OPT-IN: started only with
+  # the "indexer" profile, so an auto-deploy of this file changes nothing
+  # until both switches are flipped in .env:
+  #   INDEXER_MODE=external
+  #   COMPOSE_PROFILES=indexer        (or: docker compose --profile indexer up -d)
+  # Same image/env/volumes as backend, no published ports. It refuses to run
+  # unless INDEXER_MODE=external and idles while any embedded-mode backend is
+  # alive (two writers corrupt each other).
+  indexer:
+    profiles: ["indexer"]
+    image: ${BACKEND_IMAGE:-on-call-assistance-backend:latest}
+    container_name: oncall-indexer
+    restart: unless-stopped
+    command: ["python", "-m", "app.indexer"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      weaviate:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    env_file:
+      - .env
+    volumes:
+      - ${CODEBASE_REPO_PATH}:/repos/codebase:ro
+      - ./scip-data:/scip-data:ro
+      - ./logs:/app/logs
+    environment:
+      <<: *backend-environment
+      INDEXER_MODE: external
+    # a running job finishes its current step before exit; anything cut off
+    # is marked failed on the next start (never half-swapped)
+    stop_grace_period: 60s
     security_opt:
       - no-new-privileges:true
     cap_drop:

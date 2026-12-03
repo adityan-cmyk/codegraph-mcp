@@ -49,12 +49,33 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.debug("non-fatal error swallowed", exc_info=True)
 
-    if settings.index_on_startup and settings.codebase_root_path:
+    external_indexer = settings.indexer_mode == "external"
+    if external_indexer:
+        # The indexer process (python -m app.indexer) owns every index write:
+        # startup index/replay, the reinforcement agent and the job queue.
+        # This process only serves and follows the active-build pointer.
+        logger.info("INDEXER_MODE=external — index writes run in the indexer process; following the active-build pointer")
+    elif settings.index_on_startup and settings.codebase_root_path:
         logger.info("Auto-indexing repository on startup: %s", settings.codebase_root_path)
         import asyncio
         asyncio.get_running_loop().run_in_executor(None, index_rust_repository, None)
     elif settings.index_replay_on_startup:
-        replay_indexes_from_storage()
+        try:
+            replay_indexes_from_storage()
+        except Exception:
+            # a refused/failed replay must not crash-loop the server — the
+            # previous gen keeps serving
+            logger.exception("Startup replay failed — serving the existing indexes")
+
+    # Pointer follower: external = rebind to the gen/collection the indexer
+    # promoted; embedded = heartbeat only (lets an indexer detect that this
+    # process is also a writer) + seed the pointer once.
+    try:
+        from app.indexer.follower import start_follower
+
+        start_follower(role="api")
+    except Exception:
+        logger.warning("Failed to start the active-build pointer follower", exc_info=True)
 
     # Power-loss recovery email: if the host just booted (uptime < 30 min),
     # this start follows a power event — notify with current index stats
@@ -92,11 +113,12 @@ async def lifespan(app: FastAPI):
             "endpoints). Set API_AUTH_TOKEN before exposing port 8000.\n" + "=" * 70
         )
 
-    try:
-        from app.rag.reinforcement.agent import start_agent as start_reinforcement_agent
-        start_reinforcement_agent()
-    except Exception:
-        logger.warning("Failed to start reinforcement agent", exc_info=True)
+    if not external_indexer:
+        try:
+            from app.rag.reinforcement.agent import start_agent as start_reinforcement_agent
+            start_reinforcement_agent()
+        except Exception:
+            logger.warning("Failed to start reinforcement agent", exc_info=True)
 
     yield
 
