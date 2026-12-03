@@ -4,7 +4,7 @@ services:
     container_name: oncall-postgres
     restart: unless-stopped
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-oncall}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -17,7 +17,7 @@ services:
           cpus: "2.0"
           memory: 1G
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U oncall"]
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d oncall"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -27,7 +27,7 @@ services:
     container_name: oncall-redis
     restart: unless-stopped
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     volumes:
       - redis_data:/data
     deploy:
@@ -46,8 +46,8 @@ services:
     container_name: oncall-neo4j
     restart: unless-stopped
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?set NEO4J_PASSWORD in .env}
     volumes:
@@ -87,12 +87,14 @@ services:
           cpus: "2.0"
           memory: 3G
 
+  # Version pins: bump deliberately. Never pin BELOW the version that wrote
+  # the existing volume (weaviate/grafana data does not support downgrades).
   weaviate:
-    image: semitechnologies/weaviate:latest
+    image: semitechnologies/weaviate:1.32.0
     container_name: oncall-weaviate
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       QUERY_DEFAULTS_LIMIT: 25
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
@@ -115,6 +117,11 @@ services:
       retries: 5
 
   backend:
+    # Explicit name — run-tests.sh, auto-deploy.sh and gitops-pull.sh all
+    # expect this tag, independent of the checkout directory's name.
+    # BACKEND_IMAGE is set only by auto-deploy.sh (deploy/rollback of an exact
+    # tested image); never set it in .env — builds would be tagged with it.
+    image: ${BACKEND_IMAGE:-on-call-assistance-backend:latest}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -140,6 +147,8 @@ services:
       - ./logs:/app/logs
       - ./backups:/backups:ro
     environment:
+      # Fail closed: unset auth tokens refuse to start unless explicitly local.
+      ENVIRONMENT: ${ENVIRONMENT:-production}
       SCIP_REFINE_ENABLED: "${SCIP_REFINE_ENABLED:-false}"
       SCIP_INDEX_PATH: "/scip-data/index.scip"
       INDEX_METADATA_BACKEND: postgres
@@ -156,6 +165,9 @@ services:
       INDEXING_ALLOWED_ROOTS: '["/repos/codebase"]'
       INDEX_ON_STARTUP: "false"
       TRUSTED_HOSTS: ${TRUSTED_HOSTS}
+      # Peers allowed to assert X-Forwarded-For (the Funnel hop). Set to this
+      # project network's gateway: docker network inspect <project>_default
+      TRUSTED_PROXY_CIDRS: '${TRUSTED_PROXY_CIDRS:-["127.0.0.0/8","::1/128","172.17.0.1/32"]}'
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
       SMTP_HOST: ${SMTP_HOST:-}
@@ -185,7 +197,7 @@ services:
 
   ollama:
     profiles: ["ollama"]
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.9.0
     container_name: oncall-ollama
     restart: unless-stopped
     volumes:
@@ -205,7 +217,7 @@ services:
 
   prometheus:
     profiles: ["observability"]
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.5.0
     container_name: oncall-prometheus
     restart: unless-stopped
     environment:
@@ -227,7 +239,7 @@ services:
 
   loki:
     profiles: ["observability"]
-    image: grafana/loki:latest
+    image: grafana/loki:3.5.0
     container_name: oncall-loki
     restart: unless-stopped
     command: -config.file=/etc/loki/loki-config.yml
@@ -242,7 +254,7 @@ services:
 
   promtail:
     profiles: ["observability"]
-    image: grafana/promtail:latest
+    image: grafana/promtail:3.5.0
     container_name: oncall-promtail
     restart: unless-stopped
     command: -config.file=/etc/promtail/config.yml
@@ -258,7 +270,7 @@ services:
 
   cadvisor:
     profiles: ["observability"]
-    image: gcr.io/cadvisor/cadvisor:latest
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
     container_name: oncall-cadvisor
     restart: unless-stopped
     volumes:
@@ -275,7 +287,7 @@ services:
 
   blackbox:
     profiles: ["observability"]
-    image: prom/blackbox-exporter:latest
+    image: prom/blackbox-exporter:v0.25.0
     container_name: oncall-blackbox
     restart: unless-stopped
     command:
@@ -290,7 +302,7 @@ services:
 
   grafana:
     profiles: ["observability"]
-    image: grafana/grafana:latest
+    image: grafana/grafana:12.0.0
     container_name: oncall-grafana
     restart: unless-stopped
     ports:

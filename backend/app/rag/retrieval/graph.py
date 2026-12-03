@@ -243,32 +243,72 @@ class InMemoryGraphIndex:
 
         return neighborhoods
 
-    def cleanup_other_gens(self) -> None:
+    def list_gens(self) -> list[int]:
+        return []
+
+    def cleanup_gens(self, gens: list[int]) -> None:
+        pass
+
+    def set_active_gen(self) -> None:
         pass
 
     def close(self) -> None:
         pass
 
 
+# Previous backends kept for rollback. Neo4j backends whose gen was cleaned
+# up are pruned (forget_gens) — only in-memory / still-present gens remain.
+_HISTORY_LIMIT = 3
+
+
 class GraphIndexProxy:
     """Thread-safe proxy that delegates to an active graph index backend.
     Supports atomic swap so a rebuild can construct a new graph in the
     background while the old one continues serving queries. Also keeps
-    a history of previous backends for rollback."""
+    a bounded history of previous backends for rollback.
 
-    def __init__(self, backend) -> None:
+    The initial backend may be supplied lazily via `factory` — binding at
+    import time blocked startup for up to 60s probing Neo4j and pinned the
+    proxy to gen 0 forever if the probe failed. A lazy bind that fails is
+    retried on the next call instead."""
+
+    def __init__(self, backend=None, factory=None) -> None:
         self._lock = threading.Lock()
+        self._init_lock = threading.Lock()
         self._backend = backend
+        self._factory = factory
         self._history: list = []  # list of previous backends for rollback
 
     def swap(self, new_backend, build_id: str | None = None):
         """Atomically replace the active backend. Returns the old backend.
-        The old backend is kept in history for potential rollback."""
+        The old backend is kept in (bounded) history for potential rollback."""
+        self._active()  # force the lazy bind so history never holds None
+        evicted: list = []
         with self._lock:
             old = self._backend
             self._history.append(old)
+            if len(self._history) > _HISTORY_LIMIT:
+                evicted = self._history[:-_HISTORY_LIMIT]
+                self._history = self._history[-_HISTORY_LIMIT:]
             self._backend = new_backend
+        for backend in evicted:
+            if backend is not old and hasattr(backend, "close"):
+                backend.close()
         return old
+
+    def forget_gens(self, gens) -> list:
+        """Drop history entries whose Neo4j gen was deleted — rolling back to
+        them would serve an empty graph through a closed driver. Returns the
+        removed backends (caller closes them)."""
+        doomed = set(gens)
+        with self._lock:
+            removed = [b for b in self._history if getattr(b, "_gen", None) in doomed]
+            self._history = [b for b in self._history if b not in removed]
+        return removed
+
+    def can_rollback(self) -> bool:
+        with self._lock:
+            return bool(self._history)
 
     def rollback(self):
         """Rollback to the previous backend. Returns (old, current) or None."""
@@ -282,7 +322,18 @@ class GraphIndexProxy:
 
     def _active(self):
         with self._lock:
-            return self._backend
+            backend = self._backend
+        if backend is not None:
+            return backend
+        with self._init_lock:
+            with self._lock:
+                if self._backend is not None:
+                    return self._backend
+            built = self._factory()
+            with self._lock:
+                if self._backend is None:
+                    self._backend = built
+                return self._backend
 
     def reset(self) -> None:
         self._active().reset()
@@ -382,66 +433,107 @@ def _build_graph_index(gen: int = 0):
     return InMemoryGraphIndex()
 
 
-def _get_current_gen() -> int:
-    """Query Neo4j for the highest existing generation number.
+def _probe_gens() -> tuple[int | None, int]:
+    """One Neo4j probe: (active-gen marker or None, max Symbol gen or 0).
 
-    Retries with backoff — if Neo4j isn't ready at startup and we silently
-    return 0, the proxy binds to an empty generation and every graph read
-    fails with 'symbol not found' until the process restarts.
-    """
+    The marker is written at swap time (set_active_gen). It is ignored when
+    its gen has no nodes left (manual cleanup) so we never bind to nothing.
+    Always closes the probe driver — the old probe leaked it on failure."""
+    from app.rag.retrieval.neo4j_graph import Neo4jGraphIndex
+
+    probe = Neo4jGraphIndex(
+        uri=settings.neo4j_uri,
+        username=settings.neo4j_username,
+        password=settings.neo4j_password,
+        gen=0,
+    )
+    try:
+        with probe._get_driver().session() as session:
+            record = session.run(
+                "OPTIONAL MATCH (m:IndexMeta {key: 'graph'}) RETURN m.active_gen AS active_gen"
+            ).single()
+            active = record["active_gen"] if record else None
+            if active is not None:
+                present = session.run(
+                    "MATCH (n:Symbol {gen: $gen}) RETURN n.id AS id LIMIT 1", gen=active
+                ).single()
+                if present is None:
+                    active = None
+            record = session.run("MATCH (n:Symbol) RETURN max(n.gen) AS max_gen").single()
+            max_gen = record["max_gen"] if record and record["max_gen"] is not None else 0
+        return active, max_gen
+    finally:
+        probe.close()
+
+
+def _get_gen_state(attempts: int = 30, delay: float = 2.0) -> tuple[int, int]:
+    """(serving gen, max existing gen). Raises after `attempts` failures.
+
+    Serving gen = the persisted active marker; max(gen) only when no marker
+    exists (graphs built before the marker). Binding to max(gen) after a
+    restart mid-build served a half-built generation."""
     if settings.graph_index_backend != "neo4j":
-        return 0
+        return 0, 0
 
     import logging
     import time as _time
 
     logger = logging.getLogger(__name__)
     last_exc: Exception | None = None
-
-    for attempt in range(1, 31):
+    for attempt in range(1, attempts + 1):
         try:
-            from app.rag.retrieval.neo4j_graph import Neo4jGraphIndex
-            probe = Neo4jGraphIndex(
-                uri=settings.neo4j_uri,
-                username=settings.neo4j_username,
-                password=settings.neo4j_password,
-                gen=0,
-            )
-            driver = probe._get_driver()
-            with driver.session() as session:
-                result = session.run("MATCH (n:Symbol) RETURN max(n.gen) AS max_gen")
-                record = result.single()
-                max_gen = record["max_gen"] if record and record["max_gen"] is not None else 0
-            driver.close()
-            return max_gen
+            active, max_gen = _probe_gens()
+            if active is None:
+                if max_gen:
+                    logger.warning("No active-gen marker in Neo4j — falling back to max(gen)=%d", max_gen)
+                return max_gen, max_gen
+            return active, max(active, max_gen)
         except Exception as exc:
             last_exc = exc
-            if attempt < 30:
+            if attempt < attempts:
                 logger.warning(
-                    "Neo4j gen probe failed (attempt %d/30): %s — retrying in 2s",
-                    attempt, exc,
+                    "Neo4j gen probe failed (attempt %d/%d): %s — retrying in %.0fs",
+                    attempt, attempts, exc, delay,
                 )
-                _time.sleep(2)
-
-    logger.error(
-        "Neo4j unreachable after 30 attempts — binding graph proxy to gen 0. "
-        "Graph reads will fail until restart. Last error: %s", last_exc,
-    )
-    from app.core.notifications import send_email
-    send_email(
-        subject="[codegraph] WARNING — graph proxy bound to empty gen 0",
-        body_html=(
-            "<div class='warn'>Neo4j was unreachable at backend startup (30 retries failed). "
-            "The graph proxy is bound to gen 0 and all graph reads will return 'not found' "
-            "until the backend restarts. Last error:</div>"
-            f"<code>{last_exc}</code>"
-            "<div class='footer'>Fix: docker compose restart backend (once Neo4j is healthy)</div>"
-        ),
-    )
-    return 0
+                _time.sleep(delay)
+    raise RuntimeError(f"Neo4j unreachable after {attempts} attempts: {last_exc}") from last_exc
 
 
-graph_index = GraphIndexProxy(_build_graph_index(gen=_get_current_gen()))
+def _get_current_gen() -> int:
+    """The serving generation (see _get_gen_state).
+
+    Retries with backoff — if Neo4j isn't ready and we silently return 0,
+    callers act on an empty generation.
+    """
+    if settings.graph_index_backend != "neo4j":
+        return 0
+    try:
+        return _get_gen_state()[0]
+    except RuntimeError as exc:
+        import logging
+
+        logging.getLogger(__name__).error("Neo4j gen probe gave up — assuming gen 0. %s", exc)
+        from app.core.notifications import send_email
+        send_email(
+            subject="[codegraph] WARNING — Neo4j gen probe failed",
+            body_html=(
+                "<div class='warn'>Neo4j was unreachable (30 retries failed) while resolving the "
+                "active graph generation; gen 0 was assumed. Last error:</div>"
+                f"<code>{exc}</code>"
+                "<div class='footer'>Fix: check Neo4j health; docker compose restart backend once healthy</div>"
+            ),
+        )
+        return 0
+
+
+def _build_startup_graph_index():
+    """Lazy initial bind. Short probe; on failure raise so the next graph
+    call retries instead of pinning the proxy to an empty gen 0."""
+    serving_gen, _max_gen = _get_gen_state(attempts=2, delay=1.0)
+    return _build_graph_index(gen=serving_gen)
+
+
+graph_index = GraphIndexProxy(factory=_build_startup_graph_index)
 
 
 def get_blast_radius(symbol_id: str) -> dict[str, list[str]]:

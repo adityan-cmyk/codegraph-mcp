@@ -95,10 +95,11 @@ def get_index_progress() -> dict:
     return progress
 
 
-@router.get("/eval/golden")
+@router.post("/eval/golden")
 def run_golden_eval(limit: int = 200) -> dict:
     """Search-quality eval against verified feedback pairs; records the
-    score on the active build in the registry."""
+    score on the active build in the registry. POST: it writes (a GET could
+    be replayed by crawlers/prefetchers/link previews)."""
     from app.rag.reinforcement.golden_eval import run_eval
 
     return run_eval(limit=limit)
@@ -118,6 +119,7 @@ def query_semantic_index(payload: SemanticQueryRequest) -> list[SemanticMatch]:
 
 @router.get("/graph/{symbol_id}", response_model=GraphQueryResponse)
 def get_graph_neighborhood(symbol_id: str, depth: int = 1) -> GraphQueryResponse:
+    depth = max(1, min(depth, 5))  # same bound as the MCP traverse_graph tool
     if not semantic_index.has_symbol(symbol_id) and not graph_index.has_symbol(symbol_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Symbol was not found in the current index.")
     try:
@@ -125,14 +127,6 @@ def get_graph_neighborhood(symbol_id: str, depth: int = 1) -> GraphQueryResponse
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return GraphQueryResponse(symbol_id=symbol_id, depth=depth, neighborhoods=neighborhoods)
-
-
-@router.post("/replay", response_model=IndexingResult)
-def replay_index_snapshot() -> IndexingResult:
-    result = replay_indexes_from_storage()
-    if result is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No persisted index snapshot was found.")
-    return result
 
 
 @router.post("/ingest")

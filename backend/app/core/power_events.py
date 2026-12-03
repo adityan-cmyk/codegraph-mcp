@@ -107,8 +107,11 @@ def _collect_recovery_stats() -> list[tuple[str, str]]:
     try:
         import redis as redis_lib
 
-        r = redis_lib.Redis.from_url(settings.redis_url)
-        r.ping()
+        r = redis_lib.Redis.from_url(settings.redis_url, socket_connect_timeout=3)
+        try:
+            r.ping()
+        finally:
+            r.close()
         rows.append(("redis", "reachable"))
     except Exception as exc:
         rows.append(("redis", f"UNREACHABLE: {type(exc).__name__}"))
@@ -169,11 +172,13 @@ def check_and_notify_power_event() -> None:
         _mark_boot_alerted(boot_id)
         rows = _collect_recovery_stats()
 
+        import html
+
         from app.core.notifications import send_email
 
         html_rows = "".join(
-            f"<tr><td style='padding:4px 12px'><b>{label}</b></td>"
-            f"<td style='padding:4px 12px'>{value}</td></tr>"
+            f"<tr><td style='padding:4px 12px'><b>{html.escape(str(label))}</b></td>"
+            f"<td style='padding:4px 12px'>{html.escape(str(value))}</td></tr>"
             for label, value in rows
         )
         send_email(

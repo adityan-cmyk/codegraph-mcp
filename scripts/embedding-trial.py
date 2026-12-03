@@ -4,7 +4,7 @@
 Downloads the candidate model inside the reranker container (which already
 has sentence-transformers), embeds the golden queries and their target
 chunks, and reports hit@5 / hit@10 / MRR next to the live model's golden
-eval score (GET /api/index/eval/golden) for a side-by-side comparison.
+eval score (POST /api/index/eval/golden) for a side-by-side comparison.
 
 Usage: python3 scripts/embedding-trial.py <candidate-model>
 Default candidate: jinaai/jina-embeddings-v2-base-code (code-tuned).

@@ -12,6 +12,8 @@ import asyncio
 import inspect
 import json
 import logging
+import threading
+import time
 import traceback
 from typing import Any
 
@@ -22,6 +24,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from app.core.client_ip import client_ip as _shared_client_ip, is_trusted_proxy as _shared_is_trusted_proxy
+from app.core.rate_limit import BodySizeLimitMiddleware
 from app.mcp.tools.graph_read_tools import (
     get_tests_for_symbol,
     recent_changes_near,
@@ -713,6 +717,11 @@ _TOOLS: dict[str, Any] = {
     },
 }
 
+# Human-facing tool directory (GET / on port 8002). Hand-written here: the
+# short description and response_shape per tool. Generated from _TOOLS at
+# import (see _build_directory_tools): the tool list itself, the argument
+# docs, and descriptions for tools with no hand entry — so the directory can
+# never advertise a stale argument or miss a registered tool.
 _DIRECTORY = {
     "server": _SERVER_INFO["name"],
     "access": "read-only",
@@ -723,10 +732,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Search for symbols by partial name match. USE THIS FIRST when you don't know the exact symbol_id.",
-            "arguments": {
-                "query": "string (required) — partial name, e.g. 'CatalogClient', 'process_review'",
-                "limit": "int (optional, default 20, max 50)",
-            },
             "response_shape": {
                 "query": "string",
                 "matches": "int",
@@ -738,10 +743,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Resolve many partial names in ONE call — same per-name results as search_symbols, one round trip instead of N.",
-            "arguments": {
-                "queries": "string[] (required) — partial names, max 40",
-                "limit": "int (optional, default 5, max 20 per query)",
-            },
             "response_shape": {
                 "queries_resolved": "int",
                 "results": {"query": "symbol[]"},
@@ -754,15 +755,11 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Readers and writers of a struct field without grep — 'who reads LedgerEntry.external_ref_id'.",
-            "arguments": {
-                "struct_name": "string (optional, '' scans all)",
-                "field": "string (required), e.g. 'external_ref_id'",
-            },
             "response_shape": {
                 "readers_count": "int",
                 "writers_count": "int",
-                "readers": [{"symbol_id", "file_path", "line", "snippet", "access"}],
-                "writers": [{"symbol_id", "file_path", "line", "snippet", "access"}],
+                "readers": "array[object] — symbol_id, file_path, line, snippet, access",
+                "writers": "array[object] — symbol_id, file_path, line, snippet, access",
             },
         },
         {
@@ -770,13 +767,9 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Every symbol producing a string literal with the given fragment — catches two producers of one format disagreeing (Rust 'EXT-REF-' vs SQL 'REF-').",
-            "arguments": {
-                "pattern": "string (required), e.g. 'REF-'",
-                "limit": "int (optional, default 30, max 100)",
-            },
             "response_shape": {
                 "producers_count": "int",
-                "producers": [{"symbol_id", "kind", "file_path", "line", "literal", "in_format_macro"}],
+                "producers": "array[object] — symbol_id, kind, file_path, line, literal, in_format_macro",
                 "note": "warns when multiple distinct literals share one prefix",
             },
         },
@@ -785,10 +778,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get immediate callers, callees, type-users, and used-types for a symbol. Includes risk_factors (formula, thresholds, reasons), usage_modes per edge (pattern_match, construction, field_declaration, trait_impl, type_param, import), and optional usage_modes_filter to return only specific edge types.",
-            "arguments": {
-                "symbol_id": "string (required) — full symbol path, e.g. 'crates::catalog::client::CatalogClient'",
-                "usage_modes_filter": "string[] (optional) — filter edges by usage mode, e.g. ['pattern_match', 'construction']",
-            },
             "response_shape": {
                 "symbol_id": "string",
                 "kind": "string",
@@ -812,7 +801,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get blast radius for multiple symbols at once. Returns combined impact analysis.",
-            "arguments": {"symbol_ids": "string[] (required) — list of full symbol paths"},
             "response_shape": {
                 "queried_symbols": "int",
                 "results": "BlastRadius[]",
@@ -824,7 +812,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get the source code content of a symbol.",
-            "arguments": {"symbol_id": "string (required) — full symbol path"},
             "response_shape": {
                 "symbol_id": "string",
                 "kind": "string",
@@ -840,10 +827,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Search the codebase by meaning. Find all code related to a concept.",
-            "arguments": {
-                "query": "string (required) — natural language, e.g. 'payment validation'",
-                "limit": "int (optional, default 10, max 25)",
-            },
             "response_shape": {
                 "query": "string",
                 "matches": "int",
@@ -855,11 +838,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Find the shortest dependency path between two symbols.",
-            "arguments": {
-                "from_symbol": "string (required)",
-                "to_symbol": "string (required)",
-                "max_depth": "int (optional, default 5, max 10)",
-            },
             "response_shape": {
                 "from": "string",
                 "to": "string",
@@ -874,11 +852,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Multi-hop dependency traversal from a symbol up to N hops. Supports summary_only mode for compact output (counts per hop only).",
-            "arguments": {
-                "symbol_id": "string (required) — full symbol path",
-                "depth": "int (optional, default 1, max 5) — how many hops to traverse",
-                "summary_only": "bool (optional, default false) — return only counts, not full neighborhoods",
-            },
             "response_shape": {
                 "root_symbol": "string",
                 "depth": "int",
@@ -894,7 +867,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get total graph nodes and edges. No arguments needed.",
-            "arguments": {},
             "response_shape": {
                 "graph_nodes": "int",
                 "graph_edges": "int",
@@ -905,13 +877,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Submit feedback on semantic_search results to improve future search quality. Call after reviewing results — +1 for helpful, -1 for not helpful.",
-            "arguments": {
-                "query_text": "string (required) — the original search query",
-                "symbol_id": "string (required) — symbol from the result being rated",
-                "feedback": "int (required) — 1 or -1",
-                "original_score": "float (optional) — from the search result",
-                "reason": "string (optional) — explanation",
-            },
             "response_shape": {
                 "status": "string",
                 "query_text": "string",
@@ -924,11 +889,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Commits from the last N days touching a symbol directly or through its blast radius.",
-            "arguments": {
-                "symbol_id": "string (required)",
-                "days": "int (default 14)",
-                "include_blast_radius": "bool (default true)",
-            },
             "response_shape": {
                 "direct_commits": "array[object] — hash, date, author, subject, touched",
                 "blast_radius_commits": "array[object]",
@@ -941,9 +901,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Workspace crate dependencies from Cargo.toml — deps, dependents, cross-crate risk, crate-level cycles.",
-            "arguments": {
-                "crate": "string (optional) — single-crate view",
-            },
             "response_shape": {
                 "crate_count": "int",
                 "internal_edges": "int",
@@ -957,10 +914,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Strongly connected components in the module-level dependency graph — circular dependencies.",
-            "arguments": {
-                "min_size": "int (default 2)",
-                "limit": "int (default 10)",
-            },
             "response_shape": {
                 "cycle_count": "int",
                 "cycles": "array[object] — modules, module_count, internal_edges",
@@ -971,12 +924,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Rank files by churn x connectivity x missing test coverage — where regressions are most likely.",
-            "arguments": {
-                "days": "int (default 30)",
-                "limit": "int (default 15)",
-                "min_churn": "int (default 3)",
-                "module_prefix": "string (optional)",
-            },
             "response_shape": {
                 "hotspots": "array[object] — file_path, score, components, anchor_symbol",
                 "method": "string",
@@ -987,9 +934,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Find tests covering a symbol — test fns that call it or reference its type. Use before changing a symbol to see regression coverage.",
-            "arguments": {
-                "symbol_id": "string (required) — full symbol id, e.g. 'crates::billing::settle::process_payment'",
-            },
             "response_shape": {
                 "symbol_id": "string",
                 "tests_calling": "array[object] — symbol_id, file_path, start_line, end_line, relation=calls",
@@ -1004,7 +948,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get reinforcement learning statistics — feedback count, boosted/penalized symbols, query expansions.",
-            "arguments": {},
             "response_shape": {
                 "total_feedback": "int",
                 "boosted_symbols": "int",
@@ -1018,15 +961,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Submit full post-analysis feedback summary after PR review. This is the PRIMARY feedback mechanism — call after your entire review.",
-            "arguments": {
-                "client_id": "string (optional) — your client identifier",
-                "pr_context": "string (optional) — PR title or URL",
-                "tools_called": "array (optional) — [{tool, args, result_summary}]",
-                "results_used": "array (optional) — [{symbol_id, file_path, helpful, notes}]",
-                "results_expected": "string (optional) — what you expected but didn't find",
-                "quality_rating": "int (optional, 1-5) — overall MCP quality rating",
-                "improvement_suggestions": "string (optional) — what could be better",
-            },
             "response_shape": {
                 "feedback_id": "string",
                 "status": "string — pending",
@@ -1037,12 +971,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Enhanced symbol search with file path matching and fuzzy name resolution. Use when search_symbols returns 0 matches — searches file paths, short names, and partial matches.",
-            "arguments": {
-                "query": "string (required) — partial symbol name or file path, e.g. 'deactivate_account', 'activity_report.rs'",
-                "limit": "int (optional, default 20, max 50)",
-                "search_files": "bool (optional, default true) — also search file paths",
-                "fuzzy": "bool (optional, default true) — enable fuzzy name matching",
-            },
             "response_shape": {
                 "query": "string",
                 "matches": "int",
@@ -1054,10 +982,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Analyze a git diff and return changed symbols with blast radius AND change classification in one call. Parses diff for function/struct/trait names, classifies change types (new, signature_change, body_only, trait_impl, struct_field, deleted), resolves them against the graph, and gets blast radius for each.",
-            "arguments": {
-                "diff_text": "string (required) — full git diff text",
-                "max_symbols": "int (optional, default 10, max 30) — max symbols to analyze",
-            },
             "response_shape": {
                 "changed_files": "string[]",
                 "resolved_symbols": [{"symbol_id": "string", "change_type": "string — new|signature_change|body_only|trait_impl|struct_field|deleted", "change_details": "string", "risk_score": "string", "risk_factors": "object", "total_connections": "int"}],
@@ -1073,7 +997,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get blast radius with confidence scores AND usage modes on each edge. Confidence: 'high' = direct caller/callee, 'medium' = type reference. Usage modes: pattern_match, construction, field_declaration, trait_impl, type_param, import, type_reference. Use when you need to know how each caller uses the symbol.",
-            "arguments": {"symbol_id": "string (required) — full symbol path"},
             "response_shape": {
                 "symbol_id": "string",
                 "risk_score": "string — low|medium|high|critical",
@@ -1091,7 +1014,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Get graph build metadata — build timestamp, commit hash, classifier version, gen number, collection info. Use this to verify the graph is fresh and which classifier version was used.",
-            "arguments": {},
             "response_shape": {
                 "graph_gen": "int — current generation number",
                 "classifier_version": "string — usage mode classifier version",
@@ -1113,7 +1035,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "List all symbols defined in a file. Use to resolve a diff's file path to exact symbols — avoids guessing symbol names.",
-            "arguments": {"file_path": "string (required) — e.g. 'crates/common/src/redis/wrapper.rs'"},
             "response_shape": {
                 "file_path": "string",
                 "symbols_found": "int",
@@ -1125,7 +1046,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Typed judgments (noul yes/no, score, choice) from the local decision model. For decisions worth a ~30s wait — PR risk, triage, gating — not per-message.",
-            "arguments": {"state": "string (required, max 2000 chars)", "questions": "object (required) of named questions"},
             "response_shape": {"answers": "object — one answer per named question", "model": "string"},
         },
         {
@@ -1133,7 +1053,6 @@ _DIRECTORY = {
             "endpoint": "/mcp",
             "method": "POST (MCP tools/call)",
             "description": "Metal detector: TODO/FIXME comments, swallowed errors (let _ =), stub logging-only functions, commented-out code, and fail-open defaults within a symbol's dependency blast radius. Use on hotspots during PR review and incident triage.",
-            "arguments": {"symbol_id": "string (required)", "radius": "int (optional, default 2, max 3)", "kinds": "array (optional) — filter by warning kind"},
             "response_shape": {
                 "symbol_id": "string",
                 "radius": "int",
@@ -1154,6 +1073,49 @@ _DIRECTORY = {
 }
 
 
+def _schema_type(prop: dict) -> str:
+    typ = prop.get("type", "any")
+    if typ == "array":
+        return f"{prop.get('items', {}).get('type', 'any')}[]"
+    return "int" if typ == "integer" else "bool" if typ == "boolean" else typ
+
+
+def _schema_arguments(schema: dict) -> dict[str, str]:
+    """'name': 'type (required|optional[, default X]) — description', from the
+    JSON schema that tools/list advertises."""
+    required = set(schema.get("required", []))
+    out: dict[str, str] = {}
+    for name, prop in schema.get("properties", {}).items():
+        flags = ["required" if name in required else "optional"]
+        if "default" in prop:
+            flags.append(f"default {json.dumps(prop['default'])}")
+        text = f"{_schema_type(prop)} ({', '.join(flags)})"
+        if prop.get("description"):
+            text += f" — {prop['description']}"
+        out[name] = text
+    return out
+
+
+def _build_directory_tools(hand_entries: list[dict]) -> list[dict]:
+    by_name = {entry["name"]: entry for entry in hand_entries}
+    tools = []
+    for name, spec in _TOOLS.items():
+        hand = by_name.get(name, {})
+        doc_summary = str(spec.get("description", "")).split("\n\n")[0]
+        tools.append({
+            "name": name,
+            "endpoint": "/mcp",
+            "method": "POST (MCP tools/call)",
+            "description": hand.get("description") or " ".join(doc_summary.split()),
+            "arguments": _schema_arguments(spec["schema"]),
+            "response_shape": hand.get("response_shape", {}),
+        })
+    return tools
+
+
+_DIRECTORY["tools"] = _build_directory_tools(_DIRECTORY["tools"])
+
+
 def _jsonrpc_response(req_id: Any, result: Any) -> Response:
     payload = {"jsonrpc": "2.0", "id": req_id, "result": result}
     return Response(
@@ -1163,18 +1125,44 @@ def _jsonrpc_response(req_id: Any, result: Any) -> Response:
     )
 
 
+_REDIS_CLIENT = None
+_REDIS_URL: str | None = None
+_REDIS_LOCK = threading.Lock()
+
+
+def _redis():
+    """Process-wide Redis client for usage tracking / new-client checks.
+
+    One client = one connection pool, instead of Redis.from_url (and a fresh
+    TCP connect) per request. Bounded timeouts so a dead Redis costs at most
+    ~2s of a worker thread, never an unbounded hang. None when unconfigured."""
+    global _REDIS_CLIENT, _REDIS_URL
+    from app.core.config import settings
+
+    if not settings.redis_url:
+        return None
+    with _REDIS_LOCK:
+        if _REDIS_CLIENT is None or _REDIS_URL != settings.redis_url:
+            import redis as redis_lib
+
+            _REDIS_CLIENT = redis_lib.Redis.from_url(
+                settings.redis_url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2
+            )
+            _REDIS_URL = settings.redis_url
+        return _REDIS_CLIENT
+
+
 def _track_tool_usage(tool_name: str, arguments: dict, user: dict | None = None) -> None:
     """Count MCP tool calls and query text in Redis for the daily digest email.
 
-    `user` (from a per-user key) adds attribution — who is calling what."""
+    `user` (from a per-user key) adds attribution — who is calling what.
+    Blocking (Redis I/O) — call via asyncio.to_thread from async code."""
     try:
         from datetime import date
-        import redis as redis_lib
-        from app.core.config import settings
 
-        if not settings.redis_url:
+        r = _redis()
+        if r is None:
             return
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
         today = date.today().strftime("%Y%m%d")
         total_key = f"mcp:queries:total:{today}"
         r.incr(total_key)
@@ -1184,7 +1172,14 @@ def _track_tool_usage(tool_name: str, arguments: dict, user: dict | None = None)
             r.hincrby(user_key, f"{user.get('user_name', user.get('id', '?'))}: {tool_name}", 1)
             r.expire(user_key, 7 * 86400)
 
-        query = arguments.get("query") or arguments.get("symbol_id") or arguments.get("diff", "")[:100] or ""
+        # first non-empty string among the identifying args (analyze_pr_diff's
+        # arg is diff_text); non-str values from a sloppy client are skipped
+        query = ""
+        for field in ("query", "symbol_id", "diff_text"):
+            value = arguments.get(field)
+            if isinstance(value, str) and value:
+                query = value[:100]
+                break
         if query:
             text_key = f"mcp:queries:text:{today}"
             r.hincrby(text_key, f"{tool_name}: {str(query)[:110]}", 1)
@@ -1274,6 +1269,13 @@ async def _handle_mcp(request: Request) -> Response:
         handler = _TOOLS[tool_name]["handler"]
         import time as _t
 
+        from app.core.request_context import request_identity
+
+        # Caller identity for feedback attribution — handlers only see their
+        # arguments; asyncio.to_thread copies this context into the worker.
+        _user = getattr(request.state, "user", None)
+        request_identity.set(f"mcp-user-{_user['id']}" if _user else f"mcp-ip-{_client_key(request)}")
+
         from app.core.prom_metrics import MCP_TOOL_CALLS, MCP_TOOL_LATENCY_MS
 
         _start = _t.monotonic()
@@ -1284,7 +1286,7 @@ async def _handle_mcp(request: Request) -> Response:
                 result = await asyncio.to_thread(handler, **arguments)
             MCP_TOOL_LATENCY_MS.labels(tool=tool_name).observe((_t.monotonic() - _start) * 1000)
             MCP_TOOL_CALLS.labels(tool=tool_name, status="ok").inc()
-            _track_tool_usage(tool_name, arguments, getattr(request.state, "user", None))
+            await asyncio.to_thread(_track_tool_usage, tool_name, arguments, getattr(request.state, "user", None))
             return _respond(req_id, {
                 "content": [{"type": "text", "text": json.dumps(result, default=str)}],
                 "isError": False,
@@ -1295,7 +1297,7 @@ async def _handle_mcp(request: Request) -> Response:
             logger.exception("Tool %s failed", tool_name)
             payload: dict[str, Any] = {"error": str(exc)}
             from app.core.config import settings as _settings
-            if getattr(_settings, "tool_error_tracebacks", True):
+            if getattr(_settings, "tool_error_tracebacks", False):
                 payload["traceback"] = traceback.format_exc()[:2000]
             return _respond(req_id, {
                 "content": [{"type": "text", "text": json.dumps(payload)}],
@@ -1348,7 +1350,10 @@ async def _health(request: Request) -> JSONResponse:
 
 _routes = [
     Route("/", _tool_directory, methods=["GET"]),
-    Route("/mcp", _handle_mcp, methods=["POST", "GET"]),
+    # POST only: this server is stateless and opens no SSE stream, so GET
+    # /mcp is 405 (Allow: POST) per the streamable-HTTP spec rather than a
+    # confusing JSON parse error.
+    Route("/mcp", _handle_mcp, methods=["POST"]),
     Route("/health", _health, methods=["GET"]),
 ]
 
@@ -1359,23 +1364,10 @@ def _is_trusted_proxy(peer: str) -> bool:
     Tailscale Funnel's hop is the Docker bridge gateway — only that peer's
     XFF header is believed. Direct LAN clients are NOT trusted proxies: any
     of them could spoof XFF per request and walk around the brute-force
-    lockout and per-IP token buckets entirely.
+    lockout and per-IP token buckets entirely. (Shared with the REST API's
+    admin bucket and RateLimitMiddleware — see app/core/client_ip.py.)
     """
-    import ipaddress
-
-    from app.core.config import settings
-
-    try:
-        addr = ipaddress.ip_address(peer)
-    except ValueError:
-        return False
-    for cidr in settings.trusted_proxy_cidrs:
-        try:
-            if addr in ipaddress.ip_network(cidr, strict=False):
-                return True
-        except ValueError:
-            continue
-    return False
+    return _shared_is_trusted_proxy(peer)
 
 
 def _client_key(request: Request) -> str:
@@ -1387,11 +1379,7 @@ def _client_key(request: Request) -> str:
     gateway (see _is_trusted_proxy). Direct LAN connections fall back to the
     socket peer; their XFF headers are ignored.
     """
-    xff = request.headers.get("x-forwarded-for", "")
-    peer = request.client.host if request.client else "unknown"
-    if xff and _is_trusted_proxy(peer):
-        return xff.split(",")[0].strip()
-    return peer
+    return _shared_client_ip(request)
 
 
 class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
@@ -1407,6 +1395,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
     """
 
     _failed_attempts: dict[str, list[float]] = {}
+    _last_sweep: float = 0.0
+    _SWEEP_INTERVAL = 300
     _MAX_ATTEMPTS = 5
     _WINDOW_SEC = 60
     _LOCKOUT_SEC = 300
@@ -1416,7 +1406,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
 
     def _current_bucket_shape(self) -> tuple[int, float]:
         """Runtime-tunable via /api/admin/rate-limit (Postgres admin_settings),
-        cached 30s in-process — no per-request store hit."""
+        cached 30s in-process — no per-request store hit. Blocking on a cache
+        miss — call via asyncio.to_thread from async code."""
         import time as _time
 
         now = _time.monotonic()
@@ -1433,35 +1424,50 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
         BearerTokenAuthMiddleware._settings_cache = (now, (capacity, refill))
         return capacity, refill
 
-    def _tool_rate_limited(self, identity: str) -> tuple[bool, float]:
+    def _tool_rate_limited(self, identity: str, capacity: int, refill: float) -> tuple[bool, float]:
         from app.core.token_bucket import take_tokens
 
-        capacity, refill = self._current_bucket_shape()
         return take_tokens(f"mcp:{identity}", capacity, refill)
 
+    def _sweep_failed_attempts(self, now: float) -> None:
+        """Drop IPs whose failures have all aged past the lockout — otherwise
+        every IP that ever failed once stays in memory forever."""
+        cls = BearerTokenAuthMiddleware
+        if now - cls._last_sweep < self._SWEEP_INTERVAL:
+            return
+        cls._last_sweep = now
+        stale = [
+            ip for ip, attempts in list(self._failed_attempts.items())
+            if not attempts or now - attempts[-1] >= self._LOCKOUT_SEC
+        ]
+        for ip in stale:
+            self._failed_attempts.pop(ip, None)
+
     def _is_rate_limited(self, client_ip: str) -> bool:
-        import time
         now = time.time()
-        attempts = self._failed_attempts.get(client_ip, [])
+        self._sweep_failed_attempts(now)
+        attempts = self._failed_attempts.get(client_ip)
+        if not attempts:
+            return False
         attempts = [t for t in attempts if now - t < self._LOCKOUT_SEC]
-        self._failed_attempts[client_ip] = attempts
+        if attempts:
+            self._failed_attempts[client_ip] = attempts
+        else:
+            self._failed_attempts.pop(client_ip, None)
         recent = [t for t in attempts if now - t < self._WINDOW_SEC]
         return len(recent) >= self._MAX_ATTEMPTS
 
     def _record_failure(self, client_ip: str) -> None:
-        import time
         self._failed_attempts.setdefault(client_ip, []).append(time.time())
 
     def _notify_new_client_if_needed(self, client_ip: str, request: Request) -> None:
-        """Send an email the first time an IP successfully authenticates."""
+        """Send an email the first time an IP successfully authenticates.
+
+        Blocking (Redis + SMTP) — call via asyncio.to_thread from async code."""
         try:
-            import redis as redis_lib
-            from app.core.config import settings
-
-            if not settings.redis_url:
+            r = _redis()
+            if r is None:
                 return
-
-            r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
             key = "mcp:known_client_ips"
             is_new = r.sadd(key, client_ip) == 1
             # Refresh TTL on every authenticated request so the set stays
@@ -1519,7 +1525,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
         if provided and not hmac.compare_digest(provided, token):
             from app.core.client_tokens import resolve_user_token
 
-            user = resolve_user_token(provided)
+            # Postgres lookup — keep it off the event loop
+            user = await asyncio.to_thread(resolve_user_token, provided)
 
         # UAM resolution removed with the user-action model: the MCP bearer
         # token is the single shared credential again; the rate-limit bucket
@@ -1531,7 +1538,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
             # tests and runaway loops — the GIL means unbounded concurrent
             # tool calls starve embedding and indexing threads.
             if request.method == "POST" and request.url.path.endswith("/mcp"):
-                allowed, retry_after = self._tool_rate_limited(identity)
+                capacity, refill = await asyncio.to_thread(self._current_bucket_shape)
+                allowed, retry_after = self._tool_rate_limited(identity, capacity, refill)
                 if not allowed:
                     logger.warning("Tool-call rate limit hit for %s", identity)
                     return JSONResponse(
@@ -1540,8 +1548,8 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
                             "error": {
                                 "code": -32002,
                                 "message": (
-                                    f"Rate limit: burst capacity {self._TOOL_CAPACITY} calls, "
-                                    f"sustained {int(self._TOOL_REFILL_PER_SEC * 60)}/min "
+                                    f"Rate limit: burst capacity {capacity} calls, "
+                                    f"sustained {int(refill * 60)}/min "
                                     f"(token bucket, retry in {int(retry_after)}s)"
                                 ),
                             },
@@ -1550,7 +1558,7 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
                         headers={"Retry-After": str(int(retry_after))},
                     )
             request.state.user = user
-            self._notify_new_client_if_needed(client_ip, request)
+            await asyncio.to_thread(self._notify_new_client_if_needed, client_ip, request)
             return await call_next(request)
 
         self._record_failure(client_ip)
@@ -1575,7 +1583,9 @@ def _warn_if_auth_disabled():
 
 _app = Starlette(
     routes=_routes,
-    middleware=[Middleware(BearerTokenAuthMiddleware)],
+    # Auth outermost: unauthenticated callers are refused before we buffer
+    # anything. Body cap inside it: same 10MB limit as the REST API (413).
+    middleware=[Middleware(BearerTokenAuthMiddleware), Middleware(BodySizeLimitMiddleware)],
 )
 
 _warn_if_auth_disabled()

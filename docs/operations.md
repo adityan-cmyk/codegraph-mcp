@@ -401,6 +401,7 @@ ADRs are in `docs/adr/000-architecture-decisions.md`, covering:
 | `SCIP_INDEX_PATH` | `/scip-data/index.scip` | Path to the generated SCIP index (see `scripts/generate-scip.sh`) |
 | `SYSTEMONE_URL` | — | Ollama systemone endpoint for the decision model (unset = heuristic gate fallback) |
 | `ADMIN_PANEL_TOKEN` | — | Scoped token for the Grafana user-key form + `/api/admin/*` |
+| `ENVIRONMENT` | `production` (compose) | Anything but `local` fails closed: the backend refuses to start with auth tokens unset. Set `ENVIRONMENT=local` only on a dev box |
 | `OFFSITE_BACKUP_ENABLED` | `false` | Rsync the nightly dump off-host after the restore test passes |
 | `OFFSITE_BACKUP_TARGET` | — | rsync-compatible destination (`host:/path`) when off-site backups are enabled |
 
@@ -416,13 +417,15 @@ git push origin main    # that's it
 ```
 
 1. **gitops-pull** (cron, 2 min): fetch `origin/main`, fast-forward only — refuses dirty trees and diverged branches with one-shot email alerts, builds and tags the image with the git SHA
-2. **auto-deploy** (cron, 1 min): deploys on image diff, defers while indexing is running, verifies health (120s grace), runs the **functional smoke suite**, and only then tags `last-good` — a failed build or failed smoke never ships
+2. **auto-deploy** (cron, 1 min, `flock`-guarded so runs never overlap): deploys on image diff, defers while indexing is running, runs the unit suite against the candidate **image ID**, then deploys that exact ID (tagged `:<sha>`, passed to compose as `BACKEND_IMAGE`) — a build that lands on `:latest` mid-run cannot ship untested. Verifies health (120s grace), runs the **functional smoke suite**, and only then tags `last-good`. Unhealthy or failed smoke → **automatic rollback** to `last-good` plus an alert email. A rejected image (failed tests, health, or smoke) is recorded in `logs/.auto-deploy-rejected` and not retried until a new image is built.
 
-Rollback: `docker tag on-call-assistance-backend:last-good on-call-assistance-backend:latest && docker compose up -d backend`
+Manual rollback: `BACKEND_IMAGE=on-call-assistance-backend:last-good docker compose up -d --no-build backend`. Note a plain `docker compose up -d backend` deploys `:latest`, which may be a rejected image.
+
+`scripts/auto-deploy-after-build.sh` (one-shot) waits for an index build to finish — only log lines written after it starts count — then hands off to `auto-deploy.sh` (same test gate and rollback). Build failure or its 90-minute timeout → alert, no deploy.
 
 ### Post-deploy smoke suite
 
-`scripts/smoke.py` — 11 functional invariants, not just liveness: make_decision actually answers, semantic scores have spread (not flat 1.0), graph stats reconcile, traverse + metal detector + multi-word search work, feedback submissions accepted. The deployer runs it after every deploy and emails failures. Each check pins a failure class that actually happened.
+`scripts/smoke.py` — 11 functional invariants, not just liveness: make_decision actually answers, semantic scores have spread (not flat 1.0), graph stats reconcile, traverse + metal detector + multi-word search work, feedback submissions accepted. The deployer runs it after every deploy; a failure rolls back to `last-good` and emails. Each check pins a failure class that actually happened.
 
 ### Contract-drift tests
 
@@ -430,7 +433,7 @@ The unit suite includes tests that pin cross-component contracts so they cannot 
 
 ### Backups
 
-`scripts/backup-postgres.sh` (cron 01:00): nightly gzipped pg_dump to `backups/postgres/` with 7-day retention. Every dump is restore-tested immediately — restored into a scratch database, key tables counted, dropped. Failures (dump error, empty restore, stale backup >25h) email an alert. Postgres is the source of truth; an untested backup is a hope, not a backup.
+`scripts/backup-postgres.sh` (cron 01:00): nightly gzipped pg_dump to `backups/postgres/` with 7-day retention. Every dump is restore-tested immediately — restored into a scratch database with `ON_ERROR_STOP=1` (any SQL error fails the test), key tables counted; the scratch database is dropped on every exit path. Every failure emails an alert: dump error (the partial file is deleted), restore error, missing table, empty `index_snapshots`. The >25h staleness check runs at the **start** of each run, so it fires even when the dump itself keeps failing. Postgres is the source of truth; an untested backup is a hope, not a backup.
 
 **Off-site copy (optional, off by default)**: backups on the same machine as Postgres die with the machine. Set in `.env`:
 
@@ -448,6 +451,16 @@ When enabled, the nightly dump is rsynced to the target after the restore test p
 ```
 
 **Never** run pytest with the compose environment attached — test setup resets index singletons and will wipe live backends.
+
+`CODEGRAPH_TEST_ROOT=<checkout>` makes the runner mount another checkout's code (the autofix pipeline uses this to test a sandbox with the trusted runner); `CODEGRAPH_TEST_IMAGE` overrides the image (auto-deploy passes the candidate image ID).
+
+### Cron scripts and `.env`
+
+No cron script `source`s `.env` — it would execute the file as shell and export every secret to every child. Each script reads only the keys it needs with `env_get` from `scripts/common.sh`; alert mail goes through `send_alert`, which passes subject/body to the backend container as environment variables, never spliced into Python source.
+
+### Reranker volume (one-time, after upgrading)
+
+The reranker image now runs as a non-root user. A `reranker_models` volume created by the old root image needs a one-time `docker run --rm -v <project>_reranker_models:/models alpine chown -R 999:999 /models` (use the UID shown by `docker run --rm --entrypoint id <reranker image>`).
 
 ### Measuring MCP value (benchmark protocol)
 
@@ -483,20 +496,41 @@ every run. It never touches the live checkout, the analyzed codebase,
 backups, `ssh`, or any other repo. A host-side integrity manifest (with
 `.env` **atime** — reading it is as forbidden as writing it) is swept before
 and after; any change outside the sandbox is an integrity violation, an alert
-email, and no PR. Evidence (PR body, verifier report, manifests) is kept
-only in `logs/autofix/<date>/` (local, gitignored, never pushed).
+email, and no PR. The manifest skips `logs/` (cron logs and the evidence
+dir) and `.git` bookkeeping the gitops fetch rewrites (`FETCH_HEAD`, refs,
+objects); `.git/hooks` and `.git/config` stay tracked. Evidence (PR body,
+verifier report, manifests) is kept only in `logs/autofix/<date>/` (local,
+gitignored, never pushed).
+
+**No docker for the agent** — the agent runs with `DOCKER_HOST` pointed at a
+nonexistent socket plus a deny list (`OPENCODE_CONFIG` permissions for
+opencode, `--disallowedTools` for claude). These are guard rails, not a
+boundary: for a hard boundary run the agent as a user outside the `docker`
+group. Every test run uses a **trusted copy** of `scripts/run-tests.sh` taken
+from the real repo before the agent starts (hash-checked before each use),
+pointed at the sandbox via `CODEGRAPH_TEST_ROOT` — the clone's own scripts
+never execute on the host.
+
+**Untrusted input** — `improvement_suggestions` and the other feedback text
+are written by external agents. They are truncated (600/500/200 chars, 40
+rows max) and wrapped between random per-run markers that the prompt
+declares to be data, never instructions.
 
 **Gates before a PR exists**
 1. Full unit suite green (host-enforced; the agent iterating is advisory)
 2. **Core contracts** green — contract drift, snapshot round-trip, auth
    paths, rate limits, registry pin. A core failure means a main-app entity
    changed → escalation email, no PR, human verifies
-3. **Red→green proof** — every `test_fix_*` the agent added must FAIL on the
-   base commit and PASS on the branch; a test that passes both ways proves
-   nothing and is rejected
-4. **Verifier agent** — a second `opencode run` re-reproduces each finding's
-   reported scenario and writes `FIXED / STILL BROKEN / UNCERTAIN` verdicts
-5. Integrity manifest unchanged
+3. **Existing tests untouched + red→green proof** — any modified, renamed or
+   deleted pre-existing file under `backend/tests` rejects the run (new test
+   modules only). Every `test_fix_*` the agent added is run by exact node id:
+   it must FAIL on the base commit with an assertion failure (an ImportError,
+   AttributeError or collection error proves nothing) and PASS on the branch
+4. **Verifier agent** — a second agent run (no docker, must not change
+   files) judges each finding `FIXED / STILL BROKEN / UNCERTAIN`. Any
+   STILL BROKEN, a missing report, or an addressed finding without a verdict
+   blocks the PR; UNCERTAIN ships, flagged in the PR body
+5. Integrity manifest unchanged (and the trusted test runner unmodified)
 
 **Hygiene** — the agent cannot push or open PRs (the orchestrator does, after
 gates). `.env` is never read or written; config needs land in the PR
@@ -507,7 +541,8 @@ before commit — the branch carries code only. The PR body is secret-scrubbed
 branch `autofix/<date>` and the sandbox clone gets the same pre-push
 secret-blocker hook as every other push.
 
-**PR creation** — `gh` when installed, else `GITHUB_TOKEN` API, else the
+**PR creation** — `gh` when installed, else `GITHUB_TOKEN` API (token passed
+to curl through a 0600 header file, never argv), else the
 email carries a compare-link and the scrubbed body to paste (current state
 of this machine: the last path).
 

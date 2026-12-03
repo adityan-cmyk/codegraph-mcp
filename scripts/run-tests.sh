@@ -14,15 +14,22 @@
 # Usage: ./scripts/run-tests.sh [pytest args...]
 #   e.g. ./scripts/run-tests.sh tests/unit -q
 #        ./scripts/run-tests.sh tests/unit/test_rag_and_mcp.py -k boost -v
+#
+# CODEGRAPH_TEST_ROOT=<checkout> mounts that checkout's code instead of this
+# script's own repo. The autofix pipeline uses it so the TRUSTED copy of this
+# runner tests an untrusted sandbox clone (the clone's own scripts never run
+# on the host).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+PROJECT_ROOT="${CODEGRAPH_TEST_ROOT:-$(dirname "$SCRIPT_DIR")}"
+[ -d "$PROJECT_ROOT/backend/app" ] || { echo "ERROR: no backend/app under $PROJECT_ROOT" >&2; exit 1; }
+PROJECT_ROOT="$(cd "$PROJECT_ROOT" && pwd)"
 
 # Use the latest BUILT image (docker compose images would return the
 # RUNNING container's image, which may be older than a fresh build).
-IMAGE="on-call-assistance-backend:latest"
+IMAGE="${CODEGRAPH_TEST_IMAGE:-on-call-assistance-backend:latest}"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "ERROR: backend image not built yet — run: docker compose build backend" >&2
     exit 1

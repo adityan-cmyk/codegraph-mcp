@@ -17,24 +17,28 @@ Supply chain, hardening, access control, and admin surfaces for codegraph-mcp.
 | Measure | Status |
 |---|---|
 | **pip hash-pinning** | `requirements.txt` generated with `pip-compile --generate-hashes`, installed with `--require-hashes` |
-| **Rustup checksum** | SHA256 checksum verification before executing rustup-init |
-| **Model pinning** | Embedding model `BAAI/bge-base-en-v1.5` preloaded at build time |
+| **Rust toolchain** | Backend image: `cargo` from Debian apt (signed repo). `generate-scip.sh` gets rust-analyzer via `rustup component add` (checked against the channel manifest); `semver-checks.sh` builds cargo-semver-checks with `cargo install --locked` (crates.io checksums). No unverified binary downloads |
+| **Model preload** | Embedding model `BAAI/bge-base-en-v1.5` downloaded at build time — **not** revision-pinned or hash-checked (latest hub revision at build) |
+| **Optional deps** | `langfuse` is outside the hash-locked requirements, so it is opt-in (`--build-arg INSTALL_LANGFUSE=true`); the default image is hash-verified only |
+| **Image tags** | Third-party images pinned to explicit version tags (no `:latest`); postgres/redis/neo4j track a major version |
 | **SBOM** | Syft SPDX SBOM per image build — CI on the `oncall-assistant` branch only |
 | **Image signing** | Cosign keyless signing — CI on the `oncall-assistant` branch only |
 | **Dependency audit** | `pip-audit` — CI on the `oncall-assistant` branch only |
 | **Secret scanning** | Gitleaks on every push/PR — CI on the `oncall-assistant` branch only |
 | **Container scanning** | Trivy filesystem + image scans — CI on the `oncall-assistant` branch only |
 
-> **CI note**: `main` has no GitHub Actions — its quality gate is the on-prem pipeline (network-isolated unit suite in the deployer, functional smoke after every deploy, last-good only on pass). The SBOM/signing/audit rows above describe the `oncall-assistant` branch's CI, which does not run against this branch's commits.
+> **CI note**: `main` runs GitHub Actions (`.github/workflows/ci.yml`): pinned `ruff` lint and the network-isolated unit suite, actions pinned by commit SHA, read-only token. It is in addition to the on-prem pipeline (unit suite against the candidate image in the deployer, functional smoke after every deploy, automatic rollback to last-good on failure). The SBOM/signing/audit/scan rows above describe the `oncall-assistant` branch's CI, which does not run against this branch's commits.
 
 ### Container Hardening
 
 | Measure | Implementation |
 |---|---|
-| Non-root user | `appuser` (UID auto-assigned, `/sbin/nologin` shell) |
-| `no-new-privileges` | Prevents privilege escalation via setuid binaries |
-| `read_only` rootfs | Container filesystem is read-only; `/tmp` and `/app/.cache` are tmpfs |
-| `cap_drop: ALL` | All Linux capabilities dropped |
+| Non-root user | `appuser` in backend and reranker images (system UID, `/sbin/nologin` shell). The bind-mounted `./logs` must be writable by that UID |
+| `no-new-privileges` | Backend: prevents privilege escalation via setuid binaries |
+| `tmpfs /tmp` | Backend: `/tmp` is tmpfs (the rootfs itself is **not** read-only) |
+| `cap_drop: ALL` | Backend: all Linux capabilities dropped |
+| Datastore ports | Postgres, Redis, Neo4j and Weaviate publish on `127.0.0.1` only — reachable from the host, not the LAN |
+| Fail-closed auth | Compose sets `ENVIRONMENT=production` unless overridden: unset `API_AUTH_TOKEN`/`MCP_AUTH_TOKEN` refuse startup / requests. Only `ENVIRONMENT=local` allows running without tokens |
 | Resource limits | CPU and memory limits on all services |
 | Concurrency limits | `--limit-concurrency 100` + `--timeout-keep-alive 30` on uvicorn |
 
@@ -48,7 +52,7 @@ Supply chain, hardening, access control, and admin surfaces for codegraph-mcp.
 | Rate limiting | Per-IP, per-endpoint-class: index/admin=5/min, mutation=20/min, default=100/min |
 | Request size limit | 10MB max request body (413 on exceed) |
 | CORS | Configurable allowed origins (default: localhost only) |
-| Startup warnings | Both servers log a loud warning if their auth token is unset |
+| Unset tokens | Outside `ENVIRONMENT=local` the backend refuses to start (and auth refuses requests) when a token is unset |
 
 **Tool safety model**: 24 of the 26 MCP tools are strictly read-only (graph queries, semantic search, diff analysis, decision-model judgments — they cannot mutate any index or data). The remaining two — `submit_search_feedback` and `submit_ai_feedback` — are write tools: they record feedback in Postgres and can (indirectly, at accepted-feedback thresholds) trigger index rebuilds. They require the MCP bearer token like everything else, but do not treat them as side-effect-free.
 
@@ -82,6 +86,6 @@ Redis, tagged (`graph`, `git`, `tests`), zlib-compressed, TTL hard-capped at 4h.
 
 ## Admin surfaces
 
-Per-user keys are created from the **User keys** form panel inside Grafana's `overview` dashboard (tailnet/LAN only — the public funnel exposes 8002, not 8000). The admin panel token is entered at runtime and held in browser memory for the tab's lifetime only — never localStorage, never saved into the dashboard JSON. Every mutation goes through the admin-token-checked `/api/admin/*` endpoints; only SHA-256 hashes of issued keys are stored.
+Per-user keys are created from the **User keys** form panel inside Grafana's `overview` dashboard (tailnet/LAN only — the public funnel exposes 8002, not 8000). The panel calls only the backend on the host Grafana was opened from (`http://<that host>:8000`) — there is no fallback to other hosts, so the admin token is never sent anywhere else. The admin panel token is entered at runtime and held in browser memory for the tab's lifetime only — never localStorage, never saved into the dashboard JSON. Every mutation goes through the admin-token-checked `/api/admin/*` endpoints; only SHA-256 hashes of issued keys are stored.
 
 Capabilities: issue/list/revoke per-user keys, rate-limit tuning, query-cache stats + tagged flush, usage tables from the audit trail. The Grafana `overview` dashboard otherwise stays read-only panels (usage, logs, cache health); Grafana HTML sanitization is fully enabled — no HTML panels anywhere.

@@ -13,6 +13,29 @@ from app.schemas.codebase import (
 )
 
 
+def _dedupe_edges(edges: list[GraphEdge]) -> list[GraphEdge]:
+    """First edge per (source, target, relation) — the table's PK. A CALLS and
+    a USES edge between the same pair are distinct rows."""
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[GraphEdge] = []
+    for edge in edges:
+        key = (edge.source_symbol_id, edge.target_symbol_id, edge.relation)
+        if key not in seen:
+            seen.add(key)
+            unique.append(edge)
+    return unique
+
+
+def _edge_params(snapshot_id: str, edge: GraphEdge) -> tuple:
+    return (
+        snapshot_id,
+        edge.source_symbol_id,
+        edge.target_symbol_id,
+        edge.relation,
+        list(edge.usage_modes),
+    )
+
+
 class PostgresIndexMetadataRepository(IndexMetadataRepository):
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
@@ -24,6 +47,10 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
     def _ensure_schema(self) -> None:
         with self._connect() as connection:
             with connection.cursor() as cursor:
+                # Serialize concurrent schema migrations (backend + worker
+                # booting together) — the PK swap below is not idempotent
+                # under a race. Released at commit.
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtext('index_metadata_schema'))")
                 cursor.execute(
                     """
                     CREATE TABLE IF NOT EXISTS index_snapshots (
@@ -56,7 +83,9 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                         snapshot_id TEXT NOT NULL REFERENCES index_snapshots(snapshot_id) ON DELETE CASCADE,
                         source_symbol_id TEXT NOT NULL,
                         target_symbol_id TEXT NOT NULL,
-                        PRIMARY KEY (snapshot_id, source_symbol_id, target_symbol_id)
+                        relation TEXT NOT NULL DEFAULT 'calls',
+                        usage_modes TEXT[] NOT NULL DEFAULT '{}',
+                        PRIMARY KEY (snapshot_id, source_symbol_id, target_symbol_id, relation)
                     )
                     """
                 )
@@ -77,6 +106,50 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 cursor.execute("ALTER TABLE index_snapshots ADD COLUMN IF NOT EXISTS symbol_set_hash TEXT NOT NULL DEFAULT ''")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS is_test BOOLEAN NOT NULL DEFAULT FALSE")
                 cursor.execute("ALTER TABLE index_code_chunks ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'")
+                # Edge relation + usage modes. Rows stored before this column
+                # existed default to 'calls' — every USES edge in a legacy
+                # snapshot replays as a CALLS edge until the next full index.
+                cursor.execute("ALTER TABLE index_graph_edges ADD COLUMN IF NOT EXISTS relation TEXT NOT NULL DEFAULT 'calls'")
+                cursor.execute("ALTER TABLE index_graph_edges ADD COLUMN IF NOT EXISTS usage_modes TEXT[] NOT NULL DEFAULT '{}'")
+                # The old PK (snapshot, source, target) merged a CALLS and a
+                # USES edge between the same pair into one row. Swap it for a
+                # relation-inclusive PK — guarded so it runs once.
+                cursor.execute(
+                    """
+                    DO $$
+                    DECLARE pk_name TEXT;
+                    BEGIN
+                        SELECT conname INTO pk_name FROM pg_constraint
+                        WHERE conrelid = 'index_graph_edges'::regclass AND contype = 'p';
+                        IF pk_name IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM pg_constraint con
+                            JOIN pg_attribute att
+                              ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
+                            WHERE con.conrelid = 'index_graph_edges'::regclass
+                              AND con.contype = 'p' AND att.attname = 'relation'
+                        ) THEN
+                            EXECUTE format('ALTER TABLE index_graph_edges DROP CONSTRAINT %I', pk_name);
+                            pk_name := NULL;
+                        END IF;
+                        IF pk_name IS NULL THEN
+                            ALTER TABLE index_graph_edges
+                                ADD PRIMARY KEY (snapshot_id, source_symbol_id, target_symbol_id, relation);
+                        END IF;
+                    END $$;
+                    """
+                )
+                # Small key/value table for serving pointers that must survive
+                # restarts (e.g. the active Weaviate collection) — guessing
+                # them from object counts picked a half-built shadow.
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS index_meta_kv (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
             connection.commit()
 
     def reset(self) -> None:
@@ -101,13 +174,7 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 seen_chunks.add(key)
                 unique_chunks.append(chunk)
 
-        seen_edges: set[tuple[str, str]] = set()
-        unique_edges: list[GraphEdge] = []
-        for edge in snapshot.graph_edges:
-            key = (edge.source_symbol_id, edge.target_symbol_id)
-            if key not in seen_edges:
-                seen_edges.add(key)
-                unique_edges.append(edge)
+        unique_edges = _dedupe_edges(snapshot.graph_edges)
 
         with self._connect() as connection:
             with connection.cursor() as cursor:
@@ -151,13 +218,10 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 )
                 cursor.executemany(
                     """
-                    INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id)
-                    VALUES (%s, %s, %s)
+                    INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id, relation, usage_modes)
+                    VALUES (%s, %s, %s, %s, %s)
                     """,
-                    [
-                        (snapshot_id, edge.source_symbol_id, edge.target_symbol_id)
-                        for edge in unique_edges
-                    ],
+                    [_edge_params(snapshot_id, edge) for edge in unique_edges],
                 )
             connection.commit()
 
@@ -190,10 +254,10 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                 chunk_rows = cursor.fetchall()
                 cursor.execute(
                     """
-                    SELECT source_symbol_id, target_symbol_id
+                    SELECT source_symbol_id, target_symbol_id, relation, usage_modes
                     FROM index_graph_edges
                     WHERE snapshot_id = %s
-                    ORDER BY source_symbol_id, target_symbol_id
+                    ORDER BY source_symbol_id, target_symbol_id, relation
                     """,
                     (snapshot_row["snapshot_id"],),
                 )
@@ -287,29 +351,20 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                     )
 
                 if modified_edges:
-                    seen_e: set[tuple[str, str]] = set()
-                    unique_e: list[GraphEdge] = []
-                    for edge in modified_edges:
-                        key = (edge.source_symbol_id, edge.target_symbol_id)
-                        if key not in seen_e:
-                            seen_e.add(key)
-                            unique_e.append(edge)
-
+                    unique_e = _dedupe_edges(modified_edges)
                     cursor.executemany(
                         """
-                        DELETE FROM index_graph_edges WHERE snapshot_id = %s AND source_symbol_id = %s AND target_symbol_id = %s
+                        DELETE FROM index_graph_edges
+                        WHERE snapshot_id = %s AND source_symbol_id = %s AND target_symbol_id = %s AND relation = %s
                         """,
-                        [(snapshot_id, e.source_symbol_id, e.target_symbol_id) for e in unique_e],
+                        [(snapshot_id, e.source_symbol_id, e.target_symbol_id, e.relation) for e in unique_e],
                     )
                     cursor.executemany(
                         """
-                        INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id)
-                        VALUES (%s, %s, %s)
+                        INSERT INTO index_graph_edges (snapshot_id, source_symbol_id, target_symbol_id, relation, usage_modes)
+                        VALUES (%s, %s, %s, %s, %s)
                         """,
-                        [
-                            (snapshot_id, edge.source_symbol_id, edge.target_symbol_id)
-                            for edge in unique_e
-                        ],
+                        [_edge_params(snapshot_id, edge) for edge in unique_e],
                     )
 
                 if last_indexed_commit or symbol_set_hash:
@@ -323,4 +378,34 @@ class PostgresIndexMetadataRepository(IndexMetadataRepository):
                         """,
                         (last_indexed_commit, symbol_set_hash, snapshot_id),
                     )
+            connection.commit()
+
+    def update_last_indexed_commit(self, commit: str) -> None:
+        """Targeted pointer bump — rewriting the whole snapshot (tens of
+        thousands of rows) just to move the commit was the old behavior."""
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE index_snapshots SET last_indexed_commit = %s WHERE is_active = TRUE",
+                    (commit,),
+                )
+            connection.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT value FROM index_meta_kv WHERE key = %s", (key,))
+                row = cursor.fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connect() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO index_meta_kv (key, value, updated_at) VALUES (%s, %s, NOW())
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                    """,
+                    (key, value),
+                )
             connection.commit()

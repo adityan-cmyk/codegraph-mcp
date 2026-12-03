@@ -12,11 +12,10 @@ MARK=logs/.gitops-blocked-marker
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
+. scripts/common.sh
+
 alert() {
-    docker exec oncall-backend python -c "
-from app.core.notifications import send_email
-send_email(subject='''$1''', body_html='<div>$2</div>')
-" >> "$LOG" 2>&1 || true
+    send_alert "$1" "$2" >> "$LOG" 2>&1 || log "ALERT EMAIL FAILED for: $1"
 }
 
 # Alert at most once per distinct blocked state.

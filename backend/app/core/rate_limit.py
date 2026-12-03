@@ -23,7 +23,11 @@ _RATE_LIMIT_MUTATE = 20  # 20 mutation requests per window per IP
 _RATE_LIMIT_INDEX = 5  # 5 index/admin requests per window per IP
 
 _MUTATE_PATHS = {"/api/feedback", "/api/index/ingest", "/api/index/digest", "/api/index/notify"}
-_INDEX_PATHS = {"/api/index/repository", "/api/index/semantic/rebuild", "/api/index/replay"}
+# exact-match: /api/index/eval/golden must not swallow its GET /stats sibling
+_INDEX_PATHS = {
+    "/api/index/repository", "/api/index/semantic/rebuild", "/api/index/replay", "/api/index/eval/golden",
+}
+_SWEEP_INTERVAL = 300  # drop idle per-IP windows every 5 min
 
 
 class BodySizeLimitMiddleware:
@@ -72,9 +76,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):
         super().__init__(app)
         self._counts: dict[str, deque] = defaultdict(deque)
+        self._last_sweep = time.time()
+
+    def _sweep(self, now: float) -> None:
+        """Evict keys whose window has fully drained — without this, every
+        IP ever seen keeps an (empty) deque forever."""
+        if now - self._last_sweep < _SWEEP_INTERVAL:
+            return
+        self._last_sweep = now
+        cutoff = now - _RATE_LIMIT_WINDOW
+        stale = [k for k, w in self._counts.items() if not w or w[-1] < cutoff]
+        for k in stale:
+            self._counts.pop(k, None)
 
     def _check_rate(self, client_ip: str, limit: int) -> tuple[bool, int]:
         now = time.time()
+        self._sweep(now)
         window = self._counts[client_ip]
         while window and window[0] < now - _RATE_LIMIT_WINDOW:
             window.popleft()
@@ -87,7 +104,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.method == "OPTIONS":
             return await call_next(request)
 
-        client_ip = request.client.host if request.client else "unknown"
+        from app.core.client_ip import client_ip as _client_ip
+
+        client_ip = _client_ip(request)
 
         if client_ip in ("testclient", "127.0.0.1") and settings.environment == "local":
             response = await call_next(request)
@@ -103,7 +122,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
 
-        if any(path.startswith(p) for p in _INDEX_PATHS):
+        if path.rstrip("/") in _INDEX_PATHS:
             allowed, remaining = self._check_rate(f"index:{client_ip}", _RATE_LIMIT_INDEX)
             if not allowed:
                 return JSONResponse(

@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict
 
 from app.core.config import settings as _settings
 from app.rag.retrieval.graph import graph_index
@@ -751,30 +752,50 @@ def batch_blast_radius(symbol_ids: list[str], summary_only: bool = False, resolv
     return out
 
 
-_RECENT_SEARCHES: dict[str, dict] = {}
+# query_id -> {query, at, results}. Tool handlers run on worker threads, so
+# every access goes through _RECENT_SEARCHES_LOCK. Insertion-ordered: the
+# oldest entry is evicted first once the cap is hit.
+_RECENT_SEARCHES: "OrderedDict[str, dict]" = OrderedDict()
+_RECENT_SEARCHES_LOCK = threading.Lock()
+_RECENT_SEARCHES_MAX = 500
+_CLICK_THROUGH_WINDOW_SEC = 600
+
+
+def _remember_search(query_id: str, query: str, results: list[str]) -> None:
+    with _RECENT_SEARCHES_LOCK:
+        _RECENT_SEARCHES[query_id] = {"query": query, "at": time.monotonic(), "results": results}
+        while len(_RECENT_SEARCHES) > _RECENT_SEARCHES_MAX:
+            _RECENT_SEARCHES.popitem(last=False)
 
 
 def _record_click_through(symbol_id: str) -> None:
     """A get_symbol_content call on a recently-served search result is an
-    implicit positive signal — mine it into the feedback store."""
+    implicit positive signal — mine it into the feedback store. Attributed to
+    the calling identity, so the per-identity dedupe and daily cap apply."""
     now = time.monotonic()
-    for entry in list(_RECENT_SEARCHES.values()):
-        if now - entry["at"] > 600:
-            continue
-        if symbol_id in entry["results"][:10]:
-            try:
-                from app.rag.reinforcement.feedback_store import record_feedback
-                record_feedback(
-                    query_text=entry["query"],
-                    symbol_id=symbol_id,
-                    feedback=1,
-                    reason="implicit: content lookup on search result (click-through)",
-                    original_score=0.5,
-                )
-            except Exception:
-                logger.debug("non-fatal error swallowed", exc_info=True)
-            _RECENT_SEARCHES.pop(next((k for k, v in _RECENT_SEARCHES.items() if v is entry), None), None)
-            return
+    hit = None
+    with _RECENT_SEARCHES_LOCK:
+        for key, entry in list(_RECENT_SEARCHES.items()):
+            if now - entry["at"] > _CLICK_THROUGH_WINDOW_SEC:
+                continue
+            if symbol_id in entry["results"][:10]:
+                hit = _RECENT_SEARCHES.pop(key)
+                break
+    if hit is None:
+        return
+    try:
+        from app.core.request_context import current_identity
+        from app.rag.reinforcement.feedback_store import record_feedback
+        record_feedback(
+            query_text=hit["query"],
+            symbol_id=symbol_id,
+            feedback=1,
+            reason="implicit: content lookup on search result (click-through)",
+            original_score=0.5,
+            identity=current_identity(),
+        )
+    except Exception:
+        logger.debug("non-fatal error swallowed", exc_info=True)
 
 
 def get_symbol_content(symbol_id: str, start_line: int | None = None, end_line: int | None = None) -> dict[str, object]:
@@ -844,36 +865,53 @@ def submit_search_feedback(query_text: str, symbol_id: str = "", feedback: int =
     if feedback not in (1, -1, 0):
         return {"error": "feedback must be 1 (helpful), -1 (not helpful), or 0 (query-level only)"}
 
+    if not (query_text or "").strip():
+        return {"error": "query_text is required"}
+    reason = (reason or "")[:500]
+
     try:
+        from app.core.request_context import current_identity
         from app.rag.reinforcement import feedback_store
 
+        # Identity comes from the authenticated request (per-user key or
+        # client IP), never from the payload — it keys dedupe and the cap.
+        identity = current_identity()
         if symbol_id and feedback in (1, -1):
-            feedback_store.record_feedback(
+            if not feedback_store.is_known_symbol(symbol_id):
+                return {
+                    "status": "rejected",
+                    "mode": "per_symbol",
+                    "reason": f"symbol_id '{symbol_id[:200]}' is not in the index — only vote on ids returned by search tools",
+                    "symbol_id": symbol_id,
+                }
+            status = feedback_store.record_feedback(
                 query_text=query_text,
                 symbol_id=symbol_id,
                 original_score=original_score,
                 feedback=feedback,
                 reason=reason or None,
+                identity=identity,
             )
             return {
-                "status": "recorded",
+                "status": status,
                 "mode": "per_symbol",
-                "query_text": query_text,
+                "query_text": query_text[:feedback_store.QUERY_TEXT_MAX],
                 "symbol_id": symbol_id,
                 "feedback": feedback,
             }
         else:
-            feedback_store.record_feedback(
-                query_text=query_text,
-                symbol_id=f"_query_level:{query_text[:80]}",
+            status = feedback_store.record_feedback(
+                query_text=feedback_store.normalize_query(query_text),
+                symbol_id=feedback_store.query_level_symbol_id(query_text),
                 original_score=0.0,
                 feedback=-1,
                 reason=f"Query-level negative feedback: {reason}" if reason else "Query-level negative feedback (no specific symbol)",
+                identity=identity,
             )
             return {
-                "status": "recorded",
+                "status": status,
                 "mode": "query_level",
-                "query_text": query_text,
+                "query_text": query_text[:feedback_store.QUERY_TEXT_MAX],
                 "note": "Logged as query-level gap. Also POST to /api/feedback/ai with full analysis for build-triggering feedback.",
             }
     except Exception as exc:
@@ -1749,10 +1787,10 @@ def _rerank_via_sidecar(query: str, documents: list[str], timeout: float = 4.0) 
     """Ask the cross-encoder sidecar to score query-doc relevance. Returns
     {"order": [...], ...} or None — never raises into the search path."""
     try:
-        import requests
+        import httpx
 
         url = getattr(_settings, "reranker_url", "") or "http://reranker:8001"
-        r = requests.post(
+        r = httpx.post(
             f"{url}/rerank",
             json={"query": query, "documents": documents},
             timeout=timeout,
@@ -1867,22 +1905,15 @@ def semantic_search(query: str, limit: int = 10) -> dict[str, object]:
     # A later get_symbol_content on one of them is a click-through — the
     # agent voted with its attention, no explicit feedback needed.
     try:
-        _RECENT_SEARCHES[query_id] = {
-            "query": query,
-            "at": time.monotonic(),
-            "results": [m.symbol_id for m, _, _ in reranked],
-        }
-        if len(_RECENT_SEARCHES) > 200:
-            cutoff = time.monotonic() - 600
-            stale = [k for k, v in _RECENT_SEARCHES.items() if v["at"] < cutoff]
-            for k in stale:
-                _RECENT_SEARCHES.pop(k, None)
+        _remember_search(query_id, query, [m.symbol_id for m, _, _ in reranked])
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
     try:
         from app.rag.reinforcement.feedback_store import record_query_pattern
-        record_query_pattern(query, [m.symbol_id for m, _, _ in reranked if boost > 0])
+        # per-row boost — `boost` alone was the leaked loop variable from the
+        # rerank loop above, so the filter applied the LAST match's boost to all
+        record_query_pattern(query, [m.symbol_id for m, _, b in reranked if b > 0])
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
@@ -2139,10 +2170,12 @@ def compute_coverage(repository_path: str, chunks: list) -> dict[str, object]:
 def get_index_meta() -> dict[str, object]:
     """Get graph build metadata — build timestamp, commit hash, commit drift (commits_behind), coverage stats, gen number, and collection info. Use this to verify the graph is fresh and which classifier version was used. Read-only, safe to call anytime."""
     from app.core.index_store import index_metadata_store
-    from app.rag.retrieval.graph import _get_current_gen, graph_index
+    from app.rag.retrieval.graph import graph_index
 
     snapshot = index_metadata_store.load_snapshot()
-    gen = _get_current_gen() if hasattr(graph_index._active(), "_gen") else 0
+    # the serving proxy's gen — _get_current_gen() re-probes Neo4j with
+    # retries and can block ~60s when it is down
+    gen = getattr(graph_index._active(), "_gen", 0)
 
     try:
         from app.rag.ingestion.git_ingestor import get_last_indexed_commit, get_current_head

@@ -74,11 +74,18 @@ class Settings(BaseSettings):
     # arrives via the Docker bridge gateway). Direct LAN clients are outside
     # these CIDRs — their XFF headers are ignored, so a LAN user cannot spoof
     # past the brute-force lockout or per-IP token buckets.
+    # Default trusts loopback + the default docker0 gateway only — NOT the
+    # whole 172.16/12 range (any container on any bridge could then spoof).
+    # A compose-managed network has its own gateway (e.g. 172.18.0.1); find
+    # it with `docker network inspect <net> -f '{{(index .IPAM.Config 0).Gateway}}'`
+    # and set TRUSTED_PROXY_CIDRS='["127.0.0.0/8","::1/128","172.18.0.1/32"]'
+    # (JSON list — pydantic-settings JSON-decodes list fields from env).
     trusted_proxy_cidrs: list[str] = Field(
-        default_factory=lambda: ["127.0.0.0/8", "::1/128", "172.16.0.0/12"]
+        default_factory=lambda: ["127.0.0.0/8", "::1/128", "172.17.0.1/32"]
     )
     # Include tracebacks (paths, query text) in MCP tool-error payloads.
-    tool_error_tracebacks: bool = True
+    # Off by default: they leak filesystem paths and query text to clients.
+    tool_error_tracebacks: bool = False
 
     # Tracing
     langfuse_enabled: bool = False
@@ -124,7 +131,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=ROOT_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
 
-    @field_validator("cors_allowed_origins", "trusted_hosts", mode="before")
+    @field_validator("cors_allowed_origins", "trusted_hosts", "trusted_proxy_cidrs", mode="before")
     @classmethod
     def parse_list_env(cls, value: str | list[str] | None) -> list[str]:
         return _split_csv(value)

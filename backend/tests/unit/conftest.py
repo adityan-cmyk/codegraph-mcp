@@ -29,9 +29,31 @@ if not os.environ.get("CODEGRAPH_TESTS_ALLOW_REAL_BACKENDS"):
     # Strip any real backend connection vars
     for var in (
         "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB",
-        "NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD",
+        "POSTGRES_DSN",
+        "NEO4J_URI", "NEO4J_USER", "NEO4J_USERNAME", "NEO4J_PASSWORD",
         "WEAVIATE_URL", "WEAVIATE_API_KEY", "WEAVIATE_GRPC_ENABLED",
         "REDIS_URL",
         "T2V_INFERENCE_URL",
+        *[k for k in os.environ if k.startswith("SMTP_")],
     ):
         os.environ.pop(var, None)
+
+    # Popping is NOT enough: Settings also reads ROOT_DIR/.env, and a value
+    # there wins over an absent env var. Env vars beat env_file in
+    # pydantic-settings, so pin every connection setting to an unroutable
+    # host (.invalid never resolves) — the Settings defaults (localhost:6379,
+    # localhost/oncall, ...) could otherwise reach a real local backend.
+    os.environ["POSTGRES_DSN"] = "postgresql://invalid.invalid/none"
+    os.environ["REDIS_URL"] = "redis://invalid.invalid:6379/0"
+    os.environ["NEO4J_URI"] = "bolt://invalid.invalid:7687"
+    os.environ["NEO4J_USERNAME"] = "none"
+    os.environ["NEO4J_PASSWORD"] = ""
+    os.environ["WEAVIATE_URL"] = "http://invalid.invalid:8080"
+    # no outbound mail from tests (notify_* paths key off a truthy SMTP_HOST)
+    os.environ["SMTP_HOST"] = ""
+    os.environ["SMTP_USER"] = ""
+    os.environ["SMTP_PASSWORD"] = ""
+    os.environ["SMTP_FROM"] = ""
+    os.environ["SMTP_TO"] = "[]"
+    # fail-closed auth paths key off ENVIRONMENT; compose sets production
+    os.environ["ENVIRONMENT"] = "local"

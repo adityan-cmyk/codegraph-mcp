@@ -2,6 +2,7 @@ from pathlib import Path
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 
@@ -392,6 +393,37 @@ def _should_skip_edge_extraction(chunk: CodeChunk) -> bool:
     return chunk.kind in EDGE_EXTRACTION_SKIP_KINDS or _should_skip_for_graph(chunk)
 
 
+def _chunk_graph_metadata(chunk: CodeChunk) -> dict:
+    """Graph-node properties for a chunk — shared by full and incremental builds."""
+    return {
+        "kind": chunk.kind,
+        "file_path": chunk.file_path,
+        "start_line": chunk.start_line,
+        "end_line": chunk.end_line,
+        "module": chunk.file_path.removesuffix(".rs").replace("/", "::"),
+        "is_test": chunk.is_test,
+        "visibility": chunk.visibility,
+    }
+
+
+def _git_head_commit(target_path: Path) -> str:
+    """HEAD of the indexed repo, or "" when unavailable (not a git checkout)."""
+    try:
+        head_result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607 — fixed argv, shell=False
+            cwd=target_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if head_result.returncode == 0:
+            return head_result.stdout.strip()
+    except Exception:
+        logger.debug("non-fatal error swallowed", exc_info=True)
+    return ""
+
+
 def _extract_call_targets(
     chunk: CodeChunk,
     name_index: dict[str, list[tuple[str, str]]],
@@ -446,22 +478,6 @@ def _extract_call_targets(
             if symbol_id != chunk.symbol_id and symbol_id not in calls:
                 calls.append(symbol_id)
     return calls
-
-
-def _extract_type_references(chunk: CodeChunk, name_index: dict[str, list[tuple[str, str]]]) -> list[str]:
-    uses: list[str] = []
-    for match in TYPE_REF_PATTERN.finditer(chunk.content):
-        candidate = match.group(1) or match.group(2)
-        if not candidate:
-            continue
-        if candidate in RUST_TYPE_KEYWORDS or candidate in RUST_KEYWORDS:
-            continue
-        if candidate in DERIVE_TRAIT_NAMES:
-            continue
-        for symbol_id in _resolve_candidates(candidate, chunk.file_path, name_index, kinds=_TYPE_KINDS):
-            if symbol_id != chunk.symbol_id and symbol_id not in uses and symbol_id not in chunk.symbol_id.split("::")[:-1]:
-                uses.append(symbol_id)
-    return uses
 
 
 def _classify_usage_modes(content: str, target_short_name: str) -> list[str]:
@@ -520,52 +536,11 @@ def _extract_type_references_with_modes(chunk: CodeChunk, name_index: dict[str, 
     return results
 
 
-def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool = False) -> dict[str, int]:
-    import time as _time
-    _build_start = _time.time()
-
-    from app.core.notifications import notify_build_started
-    notify_build_started("graph+semantic", total_symbols=len(snapshot.chunks))
-
-    _start_semantic_rebuild_background(snapshot, force=force)
-
-    from app.rag.retrieval.graph import _build_graph_index, _get_current_gen, graph_index
-
-    build_id = None
-    try:
-        from app.rag.reinforcement import build_registry
-        active_build = build_registry.get_active_build()
-        parent_build_id = active_build["build_id"] if active_build else None
-    except Exception:
-        parent_build_id = None
-
-    current_gen = _get_current_gen()
-    new_gen = current_gen + 1
-    logger.info("Building new graph (gen %d) alongside existing (gen %d) — zero-downtime", new_gen, current_gen)
-    try:
-        from app.core.prom_metrics import INDEX_REBUILD_IN_PROGRESS
-        INDEX_REBUILD_IN_PROGRESS.set(1)
-    except Exception:
-        logger.debug("non-fatal error swallowed", exc_info=True)
-
-    if hasattr(semantic_index, 'get_active_collection_name'):
-        weaviate_col = semantic_index.get_active_collection_name()
-    else:
-        weaviate_col = None
-
-    try:
-        build_id = build_registry.register_build(
-            build_type="both",
-            parent_build_id=parent_build_id,
-            weaviate_collection=weaviate_col,
-            neo4j_gen=new_gen,
-        )
-    except Exception:
-        build_id = None
-
-    new_graph = _build_graph_index(gen=new_gen)
-    new_graph.reset()
-
+def _prepare_graph_edges(
+    snapshot: IndexSnapshot,
+) -> tuple[dict[str, list[str]], dict[str, list[tuple[str, list[str]]]], set[str]]:
+    """(calls_by_source, uses_with_modes_by_source, scip_covered_files) for a
+    full graph build — snapshot edges, refined by SCIP where available."""
     calls_by_source: dict[str, list[str]] = {}
     uses_with_modes_by_source: dict[str, list[tuple[str, list[str]]]] = {}
     for edge in snapshot.graph_edges:
@@ -638,41 +613,103 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
                 scip_stats.get("edges_uses", 0),
             )
 
-    chunk_meta: dict[str, dict] = {}
-    for chunk in snapshot.chunks:
-        chunk_meta[chunk.symbol_id] = {
-            "kind": chunk.kind,
-            "file_path": chunk.file_path,
-            "start_line": chunk.start_line,
-            "end_line": chunk.end_line,
-            "module": chunk.file_path.removesuffix(".rs").replace("/", "::"),
-            "is_test": chunk.is_test,
-            "visibility": chunk.visibility,
-        }
+    return calls_by_source, uses_with_modes_by_source, covered_files
 
-    for chunk in snapshot.chunks:
-        if _should_skip_for_graph(chunk):
-            continue
-        # covered files' edges come wholly from SCIP (regex was popped above);
-        # everything else is extractor-guessed. Per-edge provenance for agents
-        # and risk weighting — see get_edge_provenance / get_index_meta.
-        new_graph.upsert_symbol(
-            chunk.symbol_id,
-            calls=calls_by_source.get(chunk.symbol_id, []),
-            uses_with_modes=uses_with_modes_by_source.get(chunk.symbol_id, []),
-            metadata=chunk_meta.get(chunk.symbol_id),
-            edge_source="scip" if chunk.file_path in covered_files else "regex",
-        )
 
-    new_stats = new_graph.get_stats()
-    logger.info("New graph (gen %d) built: %d nodes, %d edges — swapping", new_gen, new_stats["graph_nodes"], new_stats["graph_edges"])
+def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool = False) -> dict[str, int]:
+    """Build a new graph gen beside the serving one and swap atomically.
+
+    Caller holds _REBUILD_MUTEX. Returns graph stats plus
+    "semantic_rebuild_started" (0 when a semantic rebuild was already running
+    and this one was skipped)."""
+    import time as _time
+    _build_start = _time.time()
+
+    from app.core.notifications import notify_build_started
+    notify_build_started("graph+semantic", total_symbols=len(snapshot.chunks))
+
+    semantic_started = _start_semantic_rebuild_background(snapshot, force=force)
+
+    from app.rag.retrieval.graph import _build_graph_index, _get_gen_state, graph_index
+
+    build_id = None
+    try:
+        from app.rag.reinforcement import build_registry
+        active_build = build_registry.get_active_build()
+        parent_build_id = active_build["build_id"] if active_build else None
+    except Exception:
+        parent_build_id = None
+
+    new_graph = None
+    try:
+        # Allocate above max(gen), not serving+1: a half-built gen left by a
+        # crash mid-build may sit above the serving one.
+        current_gen, max_gen = _get_gen_state()
+        new_gen = max_gen + 1
+        logger.info("Building new graph (gen %d) alongside existing (gen %d) — zero-downtime", new_gen, current_gen)
+        try:
+            from app.core.prom_metrics import INDEX_REBUILD_IN_PROGRESS
+            INDEX_REBUILD_IN_PROGRESS.set(1)
+        except Exception:
+            logger.debug("non-fatal error swallowed", exc_info=True)
+
+        if hasattr(semantic_index, 'get_active_collection_name'):
+            weaviate_col = semantic_index.get_active_collection_name()
+        else:
+            weaviate_col = None
+
+        try:
+            build_id = build_registry.register_build(
+                build_type="both",
+                parent_build_id=parent_build_id,
+                weaviate_collection=weaviate_col,
+                neo4j_gen=new_gen,
+            )
+        except Exception:
+            build_id = None
+
+        new_graph = _build_graph_index(gen=new_gen)
+        new_graph.reset()
+
+        calls_by_source, uses_with_modes_by_source, covered_files = _prepare_graph_edges(snapshot)
+
+        for chunk in snapshot.chunks:
+            if _should_skip_for_graph(chunk):
+                continue
+            # covered files' edges come wholly from SCIP (regex was popped above);
+            # everything else is extractor-guessed. Per-edge provenance for agents
+            # and risk weighting — see get_edge_provenance / get_index_meta.
+            new_graph.upsert_symbol(
+                chunk.symbol_id,
+                calls=calls_by_source.get(chunk.symbol_id, []),
+                uses_with_modes=uses_with_modes_by_source.get(chunk.symbol_id, []),
+                metadata=_chunk_graph_metadata(chunk),
+                edge_source="scip" if chunk.file_path in covered_files else "regex",
+            )
+
+        new_stats = new_graph.get_stats()
+        logger.info("New graph (gen %d) built: %d nodes, %d edges — swapping", new_gen, new_stats["graph_nodes"], new_stats["graph_edges"])
+
+        # The gens to retire, fixed NOW while the rebuild mutex is held. The
+        # cleanup thread runs after release; deleting "everything but mine"
+        # there could take out the NEXT build's in-flight gen.
+        old_gens = [g for g in new_graph.list_gens() if g != new_gen]
+    except Exception as exc:
+        _abort_graph_build(new_graph, build_id, exc)
+        raise
+    finally:
+        try:
+            from app.core.prom_metrics import INDEX_REBUILD_IN_PROGRESS
+            INDEX_REBUILD_IN_PROGRESS.set(0)
+        except Exception:
+            logger.debug("non-fatal error swallowed", exc_info=True)
 
     old_graph = graph_index.swap(new_graph, build_id=build_id)
+    # Persist the serving gen — startup binds to it instead of max(gen).
     try:
-        from app.core.prom_metrics import INDEX_REBUILD_IN_PROGRESS
-        INDEX_REBUILD_IN_PROGRESS.set(0)
+        new_graph.set_active_gen()
     except Exception:
-        logger.debug("non-fatal error swallowed", exc_info=True)
+        logger.warning("Failed to persist active graph gen %d", new_gen, exc_info=True)
 
     # New generation active — gen-keyed entries miss anyway, but tagged
     # graph answers (blast radius etc.) from the PREVIOUS gen still occupy
@@ -684,17 +721,22 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
-
-    def _cleanup_old_gen():
-        try:
-            new_graph.cleanup_other_gens()
-            logger.info("Cleaned up graph generations older than current (gen %d)", new_gen)
-        except Exception:
-            logger.warning("Failed to clean up old graph generation", exc_info=True)
+    def _cleanup_old_gens():
+        if old_gens:
+            try:
+                new_graph.cleanup_gens(old_gens)
+                logger.info("Cleaned up graph generations %s (serving gen %d)", old_gens, new_gen)
+                # Those gens are gone — rolling back to them would serve an
+                # empty graph, so drop them from the rollback history.
+                for stale in graph_index.forget_gens(old_gens):
+                    if stale is not old_graph and hasattr(stale, "close"):
+                        stale.close()
+            except Exception:
+                logger.warning("Failed to clean up old graph generations %s", old_gens, exc_info=True)
         if hasattr(old_graph, "close"):
             old_graph.close()
 
-    threading.Thread(target=_cleanup_old_gen, daemon=True, name=f"graph-cleanup-gen{current_gen}").start()
+    threading.Thread(target=_cleanup_old_gens, daemon=True, name=f"graph-cleanup-gen{current_gen}").start()
 
     if build_id:
         try:
@@ -707,16 +749,51 @@ def _rebuild_graph_and_semantic_parallel(snapshot: IndexSnapshot, *, force: bool
         except Exception:
             logger.warning("Failed to register build completion", exc_info=True)
 
+    if not semantic_started:
+        logger.warning(
+            "Graph gen %d built, but the semantic rebuild was SKIPPED (another one is in progress) — "
+            "semantic_documents reported as 0", new_gen,
+        )
     from app.core.notifications import notify_build_completed
     notify_build_completed(
         "graph+semantic",
         graph_nodes=new_stats["graph_nodes"],
         graph_edges=new_stats["graph_edges"],
-        semantic_documents=len(snapshot.chunks),
+        semantic_documents=len(snapshot.chunks) if semantic_started else 0,
         duration_sec=_time.time() - _build_start,
     )
 
-    return new_stats
+    return {**new_stats, "semantic_rebuild_started": int(semantic_started)}
+
+
+def _abort_graph_build(new_graph, build_id: str | None, exc: Exception) -> None:
+    """A failed build must not leave a half-built gen, a 'building' registry
+    row, or silence behind. Only the NEW gen is dropped — the serving one is
+    untouched (the swap never happened)."""
+    logger.error("Graph build failed — discarding partial generation", exc_info=exc)
+    if new_graph is not None:
+        try:
+            new_graph.reset()
+        except Exception:
+            logger.warning("Failed to delete partial graph generation", exc_info=True)
+        if hasattr(new_graph, "close"):
+            try:
+                new_graph.close()
+            except Exception:
+                logger.debug("non-fatal error swallowed", exc_info=True)
+    if build_id:
+        try:
+            from app.rag.reinforcement import build_registry
+
+            build_registry.fail_build(build_id, str(exc))
+        except Exception:
+            logger.warning("Failed to mark build %s failed", build_id, exc_info=True)
+    try:
+        from app.core.notifications import notify_build_failed
+
+        notify_build_failed("graph+semantic", str(exc))
+    except Exception:
+        logger.warning("Failed to send build-failure notification", exc_info=True)
 
 
 def _load_scip_refinement(snapshot) -> tuple | None:
@@ -741,8 +818,9 @@ def _load_scip_refinement(snapshot) -> tuple | None:
             d.relative_path for d in index.documents if d.relative_path.endswith(".rs")
         }
         # stale index (older than the indexed commit) still refines better
-        # than regex — but log the mismatch for observability
-        edges, stats = build_scip_edges(path, snapshot.chunks)
+        # than regex — but log the mismatch for observability. Reuse the
+        # parsed index: the file is large and was read twice.
+        edges, stats = build_scip_edges(path, snapshot.chunks, index=index)
         return edges, covered, stats
     except Exception:
         logger.warning("SCIP refinement failed — falling back to regex edges", exc_info=True)
@@ -787,8 +865,15 @@ def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> 
         if hasattr(semantic_index, 'begin_rebuild'):
             semantic_index.begin_rebuild()
             logger.info("Shadow collection created — old data still serving queries")
-            semantic_index.upsert_chunks(snapshot.chunks)
-            semantic_index.commit_rebuild()
+            try:
+                semantic_index.upsert_chunks(snapshot.chunks)
+                semantic_index.commit_rebuild()
+            except BaseException:
+                # A dangling shadow swallows every later incremental
+                # upsert/delete (writes target the shadow, reads the active).
+                if hasattr(semantic_index, 'abort_rebuild'):
+                    semantic_index.abort_rebuild()
+                raise
             logger.info("Semantic rebuild committed — new collection is now active")
         else:
             if force:
@@ -819,16 +904,29 @@ def _rebuild_semantic_index(snapshot: IndexSnapshot, *, force: bool = False) -> 
             logger.debug("non-fatal error swallowed", exc_info=True)
 
 
-def _start_semantic_rebuild_background(snapshot: IndexSnapshot, *, force: bool = False) -> None:
+def _start_semantic_rebuild_background(snapshot: IndexSnapshot, *, force: bool = False) -> bool:
+    """Start a background semantic rebuild. Returns False (and starts
+    nothing) when one is already running — callers must not report this
+    snapshot's documents as embedded."""
     global _semantic_rebuild_in_progress
     with _semantic_rebuild_lock:
         if _semantic_rebuild_in_progress:
-            logger.warning("Semantic rebuild already in progress, skipping")
-            return
+            logger.warning(
+                "Semantic rebuild already in progress — NOT starting another; this snapshot's "
+                "%d chunks will not be re-embedded by this request", len(snapshot.chunks),
+            )
+            return False
         _semantic_rebuild_in_progress = True
     logger.info("Starting semantic rebuild in background (%d chunks, force=%s)", len(snapshot.chunks), force)
     thread = threading.Thread(target=_rebuild_semantic_index, args=(snapshot,), kwargs={"force": force}, daemon=True)
     thread.start()
+    return True
+
+
+def _semantic_result_fields(started: bool, chunk_count: int) -> dict[str, object]:
+    if started:
+        return {"semantic_documents": chunk_count, "semantic_status": "rebuild_started"}
+    return {"semantic_documents": 0, "semantic_status": "skipped_rebuild_in_progress"}
 
 
 def semantic_rebuild_is_in_progress() -> bool:
@@ -905,20 +1003,7 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
     known_ids = {c.symbol_id for c in all_chunks}
     graph_edges.extend(e for e in sql_edges if e.target_symbol_id in known_ids)
 
-    head_commit = ""
-    try:
-        head_result = __import__("subprocess").run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=target_path,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if head_result.returncode == 0:
-            head_commit = head_result.stdout.strip()
-    except Exception:
-        logger.debug("non-fatal error swallowed", exc_info=True)
+    head_commit = _git_head_commit(target_path)
 
     snapshot = IndexSnapshot(
         repository_path=str(target_path),
@@ -941,7 +1026,7 @@ def _index_rust_repository_locked(repository_path: str | None = None) -> Indexin
 
     return IndexingResult(
         symbols_indexed=len(snapshot.chunks),
-        semantic_documents=len(snapshot.chunks),
+        **_semantic_result_fields(bool(graph_stats.get("semantic_rebuild_started", 1)), len(snapshot.chunks)),
         graph_nodes=graph_stats["graph_nodes"],
         graph_edges=graph_stats["graph_edges"],
         files_indexed=snapshot.files_indexed,
@@ -964,10 +1049,11 @@ def _replay_indexes_from_storage_locked() -> IndexingResult | None:
         semantic_index.reset_documents()
         graph_index.reset()
         return None
+    _warn_if_legacy_edge_snapshot(snapshot)
     graph_stats = _rebuild_graph_and_semantic_parallel(snapshot)
     return IndexingResult(
         symbols_indexed=len(snapshot.chunks),
-        semantic_documents=len(snapshot.chunks),
+        **_semantic_result_fields(bool(graph_stats.get("semantic_rebuild_started", 1)), len(snapshot.chunks)),
         graph_nodes=graph_stats["graph_nodes"],
         graph_edges=graph_stats["graph_edges"],
         files_indexed=snapshot.files_indexed,
@@ -975,12 +1061,37 @@ def _replay_indexes_from_storage_locked() -> IndexingResult | None:
     )
 
 
+def _warn_if_legacy_edge_snapshot(snapshot: IndexSnapshot) -> None:
+    """Snapshots stored before index_graph_edges had a relation column load
+    every edge as 'calls' (USES edges and usage modes lost) — replaying one
+    turns all type references into phantom CALLS. Any real Rust tree has USES
+    edges, so all-calls means legacy: shout, a full re-index fixes it. Tiny
+    trees (< 100 edges) can legitimately lack USES — not flagged."""
+    edges = snapshot.graph_edges
+    if len(edges) >= 100 and all(e.relation == "calls" for e in edges):
+        logger.error(
+            "LEGACY SNAPSHOT: all %d stored edges are 'calls' and none are 'uses' — this snapshot "
+            "predates edge-relation persistence. The replayed graph will misclassify type references "
+            "as calls. Run a FULL re-index (POST /api/index/repository) to repair.",
+            len(edges),
+        )
+
+
 def reindex_semantic_only() -> IndexingResult | None:
     snapshot = index_metadata_store.load_snapshot()
     if snapshot is None:
         return None
-    _start_semantic_rebuild_background(snapshot, force=True)
+    started = _start_semantic_rebuild_background(snapshot, force=True)
     graph_stats = graph_index.get_stats()
+    if not started:
+        return IndexingResult(
+            symbols_indexed=len(snapshot.chunks),
+            **_semantic_result_fields(False, len(snapshot.chunks)),
+            graph_nodes=graph_stats["graph_nodes"],
+            graph_edges=graph_stats["graph_edges"],
+            files_indexed=snapshot.files_indexed,
+            repository_path=snapshot.repository_path,
+        )
 
     # Register semantic rebuilds (autobuild path) in build history too.
     try:
@@ -1004,7 +1115,7 @@ def reindex_semantic_only() -> IndexingResult | None:
 
     return IndexingResult(
         symbols_indexed=len(snapshot.chunks),
-        semantic_documents=len(snapshot.chunks),
+        **_semantic_result_fields(True, len(snapshot.chunks)),
         graph_nodes=graph_stats["graph_nodes"],
         graph_edges=graph_stats["graph_edges"],
         files_indexed=snapshot.files_indexed,
@@ -1017,29 +1128,55 @@ def rollback_last_build(reason: str = "quality regression detected") -> dict[str
 
     This is the idempotency mechanism: if a new build produces worse results
     (based on feedback quality scores), we revert to the previous build's
-    data without re-indexing.
+    data without re-indexing. Refuses (before touching the registry) when the
+    previous graph gen has already been cleaned up — "rolling back" to it
+    used to bind an empty gen through a closed driver.
     """
+    if not _REBUILD_MUTEX.acquire(blocking=False):
+        return {"error": "A rebuild is in progress — retry the rollback after it completes"}
+    try:
+        return _rollback_last_build_locked(reason)
+    finally:
+        _REBUILD_MUTEX.release()
+
+
+def _rollback_last_build_locked(reason: str) -> dict[str, object]:
     from app.rag.reinforcement import build_registry
 
     active = build_registry.get_active_build()
     if not active:
         return {"error": "No active build to rollback from"}
 
+    # Incremental builds swap nothing; semantic-only builds swap no graph.
+    build_type = active.get("build_type")
+    rollback_graph = active.get("neo4j_gen") is not None and build_type != "incremental"
+    rollback_semantic = build_type in ("both", "semantic")
+    if rollback_graph and not graph_index.can_rollback():
+        return {
+            "error": "Previous graph generation no longer exists (cleaned up after the swap) — "
+                     "rollback would serve an empty graph. Re-index the parent commit instead.",
+        }
+
     build_id = active["build_id"]
     parent = build_registry.rollback_build(build_id, reason)
     if not parent:
         return {"error": "No parent build available for rollback"}
 
-    if hasattr(semantic_index, 'rollback_collection'):
+    restored_col = None
+    if rollback_semantic and hasattr(semantic_index, 'rollback_collection'):
         restored_col = semantic_index.rollback_collection()
-    else:
-        restored_col = None
 
-    result = graph_index.rollback()
-    if result:
-        old_backend, current_backend = result
-        if hasattr(current_backend, 'close'):
-            current_backend.close()
+    if rollback_graph:
+        result = graph_index.rollback()
+        if result:
+            restored_backend, current_backend = result
+            if hasattr(restored_backend, "set_active_gen"):
+                try:
+                    restored_backend.set_active_gen()
+                except Exception:
+                    logger.warning("Failed to persist rolled-back graph gen", exc_info=True)
+            if hasattr(current_backend, 'close'):
+                current_backend.close()
 
     logger.warning(
         "Rollback complete: build %s -> parent %s (weaviate=%s)",
@@ -1155,20 +1292,7 @@ def _incremental_update_symbols_locked(
         if e.source_symbol_id in gone_sources or e.target_symbol_id in removed_ids
     ]
 
-    head_commit = ""
-    try:
-        head_result = __import__("subprocess").run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=target_path,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if head_result.returncode == 0:
-            head_commit = head_result.stdout.strip()
-    except Exception:
-        logger.debug("non-fatal error swallowed", exc_info=True)
+    head_commit = _git_head_commit(target_path)
 
     index_metadata_store.update_incremental(
         modified_chunks=new_chunks,
@@ -1195,7 +1319,9 @@ def _incremental_update_symbols_locked(
     try:
         from app.rag.ingestion import observation_store
         observation_store.sync_observations(
-            target_path, list(snapshot.chunks), files=[str(p) for p in modified_files]
+            # all_chunks, not snapshot.chunks — the snapshot predates this
+            # sync, so changed files were scanned against stale line ranges.
+            target_path, all_chunks, files=[str(p) for p in modified_files]
         )
     except Exception:
         logger.warning("Observation sync failed (incremental)", exc_info=True)
@@ -1220,15 +1346,7 @@ def _incremental_update_symbols_locked(
             chunk.symbol_id,
             calls=calls_by_source.get(chunk.symbol_id, []),
             uses_with_modes=uses_with_modes_by_source.get(chunk.symbol_id, []),
-            metadata={
-                "kind": chunk.kind,
-                "file_path": chunk.file_path,
-                "start_line": chunk.start_line,
-                "end_line": chunk.end_line,
-                "module": chunk.file_path.removesuffix(".rs").replace("/", "::"),
-                "is_test": chunk.is_test,
-                "visibility": chunk.visibility,
-            },
+            metadata=_chunk_graph_metadata(chunk),
         )
 
     graph_stats = graph_index.get_stats()
@@ -1260,6 +1378,7 @@ def _incremental_update_symbols_locked(
     return IndexingResult(
         symbols_indexed=len(all_chunks),
         semantic_documents=len(all_chunks),
+        semantic_status="incremental",
         graph_nodes=graph_stats["graph_nodes"],
         graph_edges=graph_stats["graph_edges"],
         files_indexed=len({c.file_path for c in all_chunks}),

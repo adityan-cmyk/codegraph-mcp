@@ -93,6 +93,10 @@ class IndexingResult(BaseModel):
     graph_edges: int
     files_indexed: int
     repository_path: str
+    # "rebuild_started" — background re-embed of semantic_documents chunks;
+    # "skipped_rebuild_in_progress" — another semantic rebuild was running,
+    # nothing embedded (semantic_documents=0); "incremental" — delta upsert.
+    semantic_status: str = "rebuild_started"
 
 
 class IndexRepositoryRequest(BaseModel):

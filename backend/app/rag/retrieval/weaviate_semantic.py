@@ -6,7 +6,7 @@ from sentence_transformers import SentenceTransformer
 
 import weaviate
 from weaviate.classes.config import Configure, DataType, Property, Tokenization
-from weaviate.classes.query import MetadataQuery
+from weaviate.classes.query import Filter, MetadataQuery
 
 from app.schemas.codebase import CodeChunk, SemanticMatch
 
@@ -17,6 +17,8 @@ _UUID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "oncall-assistant.local")
 _EMBED_MODEL = None
 _EMBED_MODEL_NAME = "BAAI/bge-base-en-v1.5"
 _EMBED_DIMENSIONS = 768
+# index_meta_kv key holding the serving collection — written on every swap.
+_ACTIVE_COLLECTION_META_KEY = "weaviate_active_collection"
 
 
 def _get_embed_model():
@@ -86,10 +88,35 @@ class WeaviateSemanticIndex:
         self._progress_total = 0
         self._progress_done = 0
 
+    def _load_persisted_active_collection(self) -> str | None:
+        try:
+            from app.core.index_store import index_metadata_store
+
+            return index_metadata_store.get_meta(_ACTIVE_COLLECTION_META_KEY)
+        except Exception:
+            logger.warning("Could not read persisted active collection", exc_info=True)
+            return None
+
+    def _persist_active_collection(self, name: str) -> None:
+        try:
+            from app.core.index_store import index_metadata_store
+
+            index_metadata_store.set_meta(_ACTIVE_COLLECTION_META_KEY, name)
+        except Exception:
+            logger.warning("Could not persist active collection '%s'", name, exc_info=True)
+
     def _detect_active_collection(self) -> str:
         try:
             client = self._get_client()
             collections = client.collections.list_all()
+            # The pointer persisted at swap time wins. The count heuristic
+            # below is only a fallback for stores predating it — it picked a
+            # half-built shadow that happened to hold more objects.
+            persisted = self._load_persisted_active_collection()
+            if persisted and persisted in collections:
+                return persisted
+            if persisted:
+                logger.warning("Persisted active collection '%s' is missing — falling back to heuristic", persisted)
             if "CodeChunk" not in collections and "CodeChunkB" in collections:
                 logger.info("CodeChunk missing, CodeChunkB exists — using CodeChunkB as active")
                 return "CodeChunkB"
@@ -163,10 +190,29 @@ class WeaviateSemanticIndex:
             self._shadow_collection = None
             if hasattr(self, '_collection_cache'):
                 self._collection_cache.pop(old, None)
+            self._persist_active_collection(self._active_collection)
             logger.info(
                 "Swapped active collection '%s' -> '%s' (old kept for rollback, history depth=%d)",
                 old, self._active_collection, len(self._collection_history),
             )
+
+    def abort_rebuild(self) -> None:
+        """Abandon an in-flight shadow rebuild. Without this a failed rebuild
+        left _shadow_collection set and every later incremental upsert/delete
+        went to the invisible shadow. Best-effort deletes the shadow."""
+        with self._lock:
+            shadow = self._shadow_collection
+            self._shadow_collection = None
+            if not shadow:
+                return
+            if hasattr(self, '_collection_cache'):
+                self._collection_cache.pop(shadow, None)
+            try:
+                self._get_client().collections.delete(shadow)
+            except Exception:
+                logger.warning("Failed to delete aborted shadow collection '%s'", shadow, exc_info=True)
+            logger.warning("Aborted semantic rebuild — shadow '%s' discarded, '%s' still active",
+                           shadow, self._active_collection)
 
     def rollback_collection(self) -> str | None:
         """Rollback to the previous active collection. Returns the restored name or None."""
@@ -177,115 +223,12 @@ class WeaviateSemanticIndex:
             current = self._active_collection
             previous = self._collection_history.pop()
             self._active_collection = previous
+            self._persist_active_collection(previous)
             logger.warning("Rolled back collection '%s' -> '%s'", current, previous)
             return previous
 
     def get_active_collection_name(self) -> str:
         return self._active_collection
-
-    # ---- branch-aware indexing ----
-
-    def upsert_branch_chunks(self, chunks: list[CodeChunk], branch_name: str) -> None:
-        """Index branch-specific chunks into a separate collection."""
-        col_name = f"CodeChunk_{branch_name}"[:63]
-        self._create_code_chunk_collection(col_name)
-        collection = self._get_client().collections.get(col_name)
-        batch_size = 20
-        embed_batch_size = 64
-
-        for i in range(0, len(chunks), embed_batch_size):
-            batch_chunks = chunks[i:i + embed_batch_size]
-            enriched = [_enrich_text(c.symbol_id, c.content) for c in batch_chunks]
-            embeddings = embed_texts(enriched)
-            with collection.batch.fixed_size(batch_size=batch_size) as batch:
-                for chunk, vec in zip(batch_chunks, embeddings, strict=False):
-                    obj_uuid = str(uuid.uuid5(_UUID_NAMESPACE, f"{branch_name}:{chunk.symbol_id}"))
-                    batch.add_object(
-                        properties={
-                            "symbol_id": chunk.symbol_id,
-                            "file_path": chunk.file_path,
-                            "language": chunk.language,
-                            "kind": chunk.kind,
-                            "content": chunk.content,
-                            "start_line": chunk.start_line,
-                            "end_line": chunk.end_line,
-                        },
-                        uuid=obj_uuid,
-                        vector=vec,
-                    )
-            logger.info("Branch index: %d/%d chunks (collection: %s)", min(i + embed_batch_size, len(chunks)), len(chunks), col_name)
-
-    def query_branch_chunks(self, query: str, branch_name: str, limit: int = 5) -> list[SemanticMatch]:
-        """Query branch-specific collection."""
-        col_name = f"CodeChunk_{branch_name}"[:63]
-        try:
-            collection = self._get_client().collections.get(col_name)
-        except Exception:
-            return []
-        query_vec = embed_text(query)
-        response = collection.query.hybrid(
-            query=query,
-            vector=query_vec,
-            alpha=0.5,
-            limit=limit,
-            return_metadata=MetadataQuery(distance=True, score=True),
-        )
-        results: list[SemanticMatch] = []
-        for obj in response.objects:
-            score = _obj_score(obj)
-            results.append(
-                SemanticMatch(
-                    symbol_id=obj.properties["symbol_id"],
-                    score=score,
-                    content=obj.properties["content"],
-                    source=obj.properties["file_path"],
-                )
-            )
-        return results
-
-    def query_all_collections(self, query: str, limit: int = 5) -> list[SemanticMatch]:
-        """Query active collection + all branch collections, merge results."""
-        results = self.query_chunks(query, limit=limit)
-
-        try:
-            all_cols = self._get_client().collections.list_all()
-            branch_cols = [c for c in all_cols if c.startswith("CodeChunk_")]
-            for col_name in branch_cols:
-                try:
-                    collection = self._get_client().collections.get(col_name)
-                    query_vec = embed_text(query)
-                    response = collection.query.hybrid(
-                        query=query,
-                        vector=query_vec,
-                        alpha=0.5,
-                        limit=limit,
-                        return_metadata=MetadataQuery(distance=True, score=True),
-                    )
-                    for obj in response.objects:
-                        score = _obj_score(obj)
-                        results.append(
-                            SemanticMatch(
-                                symbol_id=obj.properties["symbol_id"],
-                                score=score,
-                                content=obj.properties["content"],
-                                source=obj.properties["file_path"],
-                            )
-                        )
-                except Exception:
-                    logger.debug("non-fatal error swallowed", exc_info=True)
-        except Exception:
-            logger.debug("non-fatal error swallowed", exc_info=True)
-
-        results.sort(key=lambda m: m.score, reverse=True)
-        return results[:limit]
-
-    def clear_branch_index(self, branch_name: str) -> None:
-        col_name = f"CodeChunk_{branch_name}"[:63]
-        try:
-            self._get_client().collections.delete(col_name)
-            logger.info("Cleared branch collection: %s", col_name)
-        except Exception:
-            logger.debug("non-fatal error swallowed", exc_info=True)
 
     def reset(self) -> None:
         """Reset all documents (test helper)."""
@@ -294,8 +237,12 @@ class WeaviateSemanticIndex:
         self.reset_documents()
 
     def reset_documents(self) -> None:
-        """Backward-compatible entry point — now uses shadow pattern."""
+        """Empty the index via the shadow pattern: swap to a fresh, empty
+        collection (the old one stays in history for rollback). Beginning
+        without committing left a dangling shadow that swallowed every later
+        write."""
         self.begin_rebuild()
+        self.commit_rebuild()
 
     # ---- writes ----
 
@@ -414,7 +361,7 @@ class WeaviateSemanticIndex:
         collection = self._get_client().collections.get(self._active_collection)
         try:
             response = collection.query.fetch_objects(
-                filters={"path": ["symbol_id"], "operator": "Equal", "valueText": symbol_id},
+                filters=Filter.by_property("symbol_id").equal(symbol_id),
                 limit=1,
             )
             return len(response.objects) > 0
@@ -425,7 +372,7 @@ class WeaviateSemanticIndex:
         collection = self._get_client().collections.get(self._active_collection)
         try:
             response = collection.query.fetch_objects(
-                filters={"path": ["symbol_id"], "operator": "Equal", "valueText": symbol_id},
+                filters=Filter.by_property("symbol_id").equal(symbol_id),
                 limit=1,
             )
             if not response.objects:

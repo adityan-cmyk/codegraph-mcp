@@ -1,8 +1,15 @@
 """Detailed SMTP email notifications for build lifecycle, nightly sync, and client activity.
 
 Sends HTML emails with tables for readability in Gmail/clients.
+
+Escaping rule: every interpolated value that can originate outside this
+process — client/feedback text, query text, Redis-tracked tool args, request
+headers, user names, commit messages, exception text — goes through _e()
+before it lands in HTML. Subjects are stripped of CR/LF (header injection).
 """
 
+import contextlib
+import html as html_lib
 import logging
 import smtplib
 from email.mime.text import MIMEText
@@ -43,6 +50,31 @@ _STYLE = """
 """
 
 
+def _e(value: object) -> str:
+    """HTML-escape any value for interpolation into an email body."""
+    return html_lib.escape("" if value is None else str(value), quote=True)
+
+
+def _clean_subject(subject: str) -> str:
+    """Single-line subject: CR/LF would let a value inject mail headers."""
+    return " ".join(str(subject).replace("\r", " ").replace("\n", " ").split())
+
+
+@contextlib.contextmanager
+def _redis():
+    """Short-lived Redis client that is always closed (no leaked pools)."""
+    import redis as redis_lib
+
+    r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
+    try:
+        yield r
+    finally:
+        try:
+            r.close()
+        except Exception:
+            logger.debug("redis close failed", exc_info=True)
+
+
 def _smtp_configured() -> bool:
     return bool(
         settings.smtp_host
@@ -55,7 +87,7 @@ def _smtp_configured() -> bool:
 
 def _badge(trigger: str) -> str:
     cls = "badge-nightly" if "sync" in trigger else ("badge-auto" if "auto" in trigger else "badge-manual")
-    return f"<span class='badge {cls}'>{trigger}</span>"
+    return f"<span class='badge {cls}'>{_e(trigger)}</span>"
 
 
 def _trend(current: float, previous: float | None, higher_is_good: bool = True) -> str:
@@ -97,7 +129,7 @@ def _html(subject: str, body_html: str) -> str:
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">{_STYLE}</head>
 <body><div class="card">
-<h2>{subject}</h2>
+<h2>{_e(subject)}</h2>
 {body_html}
 <div class="footer">codegraph-mcp · automated notification</div>
 </div></body></html>"""
@@ -144,6 +176,28 @@ def _ensure_email_log_schema() -> None:
     _EMAIL_LOG_SCHEMA_READY = True
 
 
+# The audit log keeps a truncated copy of the body — enough to see what was
+# sent; full digests (~50KB each) made email_log the fastest-growing table.
+_EMAIL_LOG_BODY_MAX = 4000
+
+
+def prune_email_log(retention_days: int = 90) -> int:
+    """Retention: delete email_log rows older than the window."""
+    import psycopg
+
+    _ensure_email_log_schema()
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM email_log WHERE sent_at < NOW() - make_interval(days => %s)",
+                (retention_days,),
+            )
+            deleted = cur.rowcount
+        conn.commit()
+    logger.info("Email log retention prune: %d rows", deleted)
+    return deleted
+
+
 def _log_email(sender: str, recipient: str, subject: str, metadata: dict) -> None:
     """Best-effort audit trail of every sent (or failed) email.
 
@@ -183,6 +237,7 @@ def send_email(subject: str, body_html: str, retries: int = 3, retry_delay: floa
         logger.debug("SMTP not configured, skipping notification: %s", subject)
         return False
 
+    subject = _clean_subject(subject)
     sender = settings.smtp_from or settings.smtp_user
     recipient = ", ".join(settings.smtp_to)
 
@@ -209,7 +264,7 @@ def send_email(subject: str, body_html: str, retries: int = 3, retry_delay: floa
                 "status": "sent",
                 "attempts": attempt,
                 "smtp_host": settings.smtp_host,
-                "body_html": _html(subject, body_html),
+                "body_html": _html(subject, body_html)[:_EMAIL_LOG_BODY_MAX],
             })
             return True
         except Exception as exc:
@@ -232,19 +287,19 @@ def send_email(subject: str, body_html: str, retries: int = 3, retry_delay: floa
                     "attempts": attempt,
                     "smtp_host": settings.smtp_host,
                     "error": f"{type(exc).__name__}: {exc}",
-                    "body_html": _html(subject, body_html),
+                    "body_html": _html(subject, body_html)[:_EMAIL_LOG_BODY_MAX],
                 })
     return False
 
 
 def _short(commit: str | None) -> str:
-    return f"<code>{commit[:12]}</code>" if commit else "unknown"
+    return f"<code>{_e(commit[:12])}</code>" if commit else "unknown"
 
 
 def _commit_range(from_commit: str | None, to_commit: str | None) -> str:
     """Single-line inline commit range: old → new (no wrapping/stacking)."""
-    old = from_commit[:12] if from_commit else "unknown"
-    new = to_commit[:12] if to_commit else "unknown"
+    old = _e(from_commit[:12]) if from_commit else "unknown"
+    new = _e(to_commit[:12]) if to_commit else "unknown"
     return (
         f"<span style='white-space:nowrap;font-family:Consolas,monospace;font-size:12px'>"
         f"{old} <span style='color:#0f3460;font-weight:700'>&rarr;</span> {new}</span>"
@@ -263,9 +318,8 @@ def _estimate_completion(total_symbols: int) -> str:
     """Estimate build duration from historical data stored in Redis."""
     try:
         import json
-        import redis as redis_lib
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
-        history = r.lrange("build:duration_history", -5, -1)
+        with _redis() as r:
+            history = r.lrange("build:duration_history", -5, -1)
         if not history:
             return "unknown <i>(no history yet — will improve)</i>"
         rates = []
@@ -287,15 +341,14 @@ def _record_build_duration(total_symbols: int, duration_sec: float) -> None:
     try:
         import json
         import time
-        import redis as redis_lib
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
-        r.lpush("build:duration_history", json.dumps({
-            "symbols": total_symbols,
-            "duration_sec": duration_sec,
-            "timestamp": time.time(),
-        }))
-        r.ltrim("build:duration_history", 0, 19)
-        r.expire("build:duration_history", 90 * 86400)  # 90 days, refreshed each build
+        with _redis() as r:
+            r.lpush("build:duration_history", json.dumps({
+                "symbols": total_symbols,
+                "duration_sec": duration_sec,
+                "timestamp": time.time(),
+            }))
+            r.ltrim("build:duration_history", 0, 19)
+            r.expire("build:duration_history", 90 * 86400)  # 90 days, refreshed each build
     except Exception:
         logger.debug("Failed to record build duration", exc_info=True)
 
@@ -315,7 +368,7 @@ def notify_build_started(
         cards.append({"num": str(files_changed), "label": "files changed"})
 
     rows = [
-        ("Build type", f"<b>{build_type}</b>"),
+        ("Build type", f"<b>{_e(build_type)}</b>"),
         ("Trigger", _badge(trigger)),
     ]
     if from_commit or to_commit:
@@ -332,9 +385,8 @@ def _get_previous_build_stats() -> dict:
     """Fetch previous build stats from Redis for trend comparison."""
     try:
         import json
-        import redis as redis_lib
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
-        raw = r.get("build:last_stats")
+        with _redis() as r:
+            raw = r.get("build:last_stats")
         return json.loads(raw) if raw else {}
     except Exception:
         return {}
@@ -345,9 +397,8 @@ def _save_build_stats(stats: dict) -> None:
         return
     try:
         import json
-        import redis as redis_lib
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
-        r.set("build:last_stats", json.dumps(stats), ex=90 * 86400)  # 90 days
+        with _redis() as r:
+            r.set("build:last_stats", json.dumps(stats), ex=90 * 86400)  # 90 days
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
@@ -385,14 +436,14 @@ def notify_build_completed(
     html_parts = [
         _stat_cards(cards),
         _kv_table([
-            ("Build type", f"<b>{build_type}</b>"),
+            ("Build type", f"<b>{_e(build_type)}</b>"),
             ("Trigger", _badge(trigger)),
         ] + ([("Commit range", _commit_range(from_commit, to_commit))] if from_commit or to_commit else [])),
     ]
 
     # Commits merged
     if commit_messages:
-        commits_html = "".join(f"<div class='commit'>{msg}</div>" for msg in commit_messages[:20])
+        commits_html = "".join(f"<div class='commit'>{_e(msg)}</div>" for msg in commit_messages[:20])
         more = f"<div style='color:#8b8fa3;font-size:12px'>&hellip; and {len(commit_messages) - 20} more</div>" if len(commit_messages) > 20 else ""
         html_parts.append(f"<div class='section'>Commits merged ({len(commit_messages)})</div>{commits_html}{more}")
 
@@ -404,7 +455,7 @@ def notify_build_completed(
             d = "/".join(parts[:3]) if len(parts) > 3 else f
             by_dir[d] = by_dir.get(d, 0) + 1
         rows = "".join(
-            f"<tr><td><code>{d}</code></td><td style='text-align:right'><b>{c}</b></td></tr>"
+            f"<tr><td><code>{_e(d)}</code></td><td style='text-align:right'><b>{c}</b></td></tr>"
             for d, c in sorted(by_dir.items(), key=lambda x: -x[1])[:10]
         )
         html_parts.append(
@@ -415,7 +466,7 @@ def notify_build_completed(
     # High-impact symbols
     if high_impact_symbols:
         rows = "".join(
-            f"<tr><td style='text-align:right'><b>{s['callers']}</b></td><td><code>{s['symbol_id']}</code></td></tr>"
+            f"<tr><td style='text-align:right'><b>{_e(s['callers'])}</b></td><td><code>{_e(s['symbol_id'])}</code></td></tr>"
             for s in high_impact_symbols[:10]
         )
         html_parts.append(
@@ -456,11 +507,11 @@ def notify_build_failed(build_type: str, error: str, trigger: str = "manual") ->
         subject=f"[codegraph] Build FAILED — {build_type}",
         body_html=(
             _kv_table([
-                ("Build type", f"<b>{build_type}</b>"),
-                ("Trigger", trigger),
+                ("Build type", f"<b>{_e(build_type)}</b>"),
+                ("Trigger", _e(trigger)),
                 ("Status", "<span class='fail'>FAILED</span>"),
             ])
-            + f"<div class='section'>Error</div><div class='warn' style='font-family:Consolas,monospace'>{error[:2000]}</div>"
+            + f"<div class='section'>Error</div><div class='warn' style='font-family:Consolas,monospace'>{_e(error[:2000])}</div>"
             + "<div class='footer'>Check logs: <code>docker logs oncall-backend --tail 100</code></div>"
         ),
     )
@@ -468,11 +519,11 @@ def notify_build_failed(build_type: str, error: str, trigger: str = "manual") ->
 
 def notify_nightly_sync_failed(stage: str, error: str, detail: str = "") -> None:
     body = _kv_table([
-        ("Failed stage", f"<span class='fail'>{stage}</span>"),
+        ("Failed stage", f"<span class='fail'>{_e(stage)}</span>"),
         ("Time", "last night"),
-    ]) + f"<div class='section'>Error</div><div class='warn' style='font-family:Consolas,monospace'>{error[:1000]}</div>"
+    ]) + f"<div class='section'>Error</div><div class='warn' style='font-family:Consolas,monospace'>{_e(error[:1000])}</div>"
     if detail:
-        body += f"<div class='section'>Detail</div><div style='font-family:Consolas,monospace;font-size:12px'>{detail[:2000]}</div>"
+        body += f"<div class='section'>Detail</div><div style='font-family:Consolas,monospace;font-size:12px'>{_e(detail[:2000])}</div>"
     body += "<div class='footer'>Check logs: <code>~/repos/on-call-assistance/logs/nightly-sync.log</code></div>"
     send_email(
         subject=f"[codegraph] Nightly sync FAILED — {stage}",
@@ -484,16 +535,14 @@ def _usage_section() -> str:
     """MCP usage over the last 24h + unique clients + top queries."""
     try:
         from datetime import date, timedelta
-        import redis as redis_lib
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
 
         today = date.today().strftime("%Y%m%d")
         yesterday = (date.today() - timedelta(days=1)).strftime("%Y%m%d")
-        total = int(r.get(f"mcp:queries:total:{today}") or 0) + int(r.get(f"mcp:queries:total:{yesterday}") or 0)
-        clients = int(r.scard("mcp:known_client_ips") or 0)
-
-        text_key = f"mcp:queries:text:{today}"
-        top = r.hgetall(text_key) or {}
+        with _redis() as r:
+            total = int(r.get(f"mcp:queries:total:{today}") or 0) + int(r.get(f"mcp:queries:total:{yesterday}") or 0)
+            clients = int(r.scard("mcp:known_client_ips") or 0)
+            text_key = f"mcp:queries:text:{today}"
+            top = r.hgetall(text_key) or {}
         top_queries = sorted(top.items(), key=lambda kv: -int(kv[1]))[:5]
 
         cards = [
@@ -503,7 +552,7 @@ def _usage_section() -> str:
         html = "<div class='section'>MCP usage</div>" + _stat_cards(cards)
         if top_queries:
             rows = "".join(
-                f"<tr><td style='text-align:right'><b>{count}</b></td><td><code>{q[:80]}</code></td></tr>"
+                f"<tr><td style='text-align:right'><b>{_e(count)}</b></td><td><code>{_e(q[:80])}</code></td></tr>"
                 for q, count in top_queries
             )
             html += f"<table><tr><th style='width:70px'>Calls</th><th>Top queries today</th></tr>{rows}</table>"
@@ -516,7 +565,6 @@ def _index_health_section() -> str:
     """Index provenance: gen, model, collection, snapshot age, last build duration."""
     try:
         import json
-        import redis as redis_lib
         from app.rag.retrieval.graph import graph_index
         from app.rag.retrieval.semantic import semantic_index
 
@@ -542,8 +590,8 @@ def _index_health_section() -> str:
         except Exception:
             logger.debug("non-fatal error swallowed", exc_info=True)
 
-        r = redis_lib.Redis.from_url(settings.redis_url, decode_responses=True)
-        history = r.lrange("build:duration_history", 0, 0)
+        with _redis() as r:
+            history = r.lrange("build:duration_history", 0, 0)
         last_build = "unknown"
         if history:
             entry = json.loads(history[0])
@@ -558,7 +606,7 @@ def _index_health_section() -> str:
             + _kv_table([
                 ("Graph", f"{nodes:,} nodes, {edges:,} edges"),
                 ("Embedding model", "BAAI/bge-base-en-v1.5 (768-dim)"),
-                ("Weaviate collection", f"<code>{collection}</code>"),
+                ("Weaviate collection", f"<code>{_e(collection)}</code>"),
                 ("Snapshot age", snapshot_age),
                 ("Last build", last_build),
             ])
@@ -600,7 +648,7 @@ def _recent_commits_section(n: int = 3) -> str:
         commits = [l.strip() for l in out.stdout.splitlines() if l.strip()]
         if not commits:
             return ""
-        rows = "".join(f"<div class='commit'>{c}</div>" for c in commits)
+        rows = "".join(f"<div class='commit'>{_e(c)}</div>" for c in commits)
         return f"<div class='section'>At HEAD (indexed)</div>{rows}"
     except Exception:
         return ""
@@ -626,7 +674,7 @@ def notify_sync_up_to_date(head_commit: str | None) -> None:
             + _kv_table([
                 ("Status", "<span class='ok'>Up to date — no reindex needed</span>"),
                 ("Trigger", _badge("nightly_sync")),
-                ("Head commit", f"<code>{commit}</code>"),
+                ("Head commit", f"<code>{_e(commit)}</code>"),
             ])
         ),
     )
@@ -667,7 +715,7 @@ def notify_daily_digest() -> None:
         ])
         + _kv_table([
             ("Index status", up_to_date),
-            ("Head commit", f"<code>{head_commit}</code>"),
+            ("Head commit", f"<code>{_e(head_commit)}</code>"),
         ])
         + _usage_section()
         + _index_health_section()
@@ -709,13 +757,13 @@ def _feedback_summary_section() -> str:
     status_counts: dict[str, int] = {}
     for r in ai_rows:
         status_counts[r.get("status", "?")] = status_counts.get(r.get("status", "?"), 0) + 1
-    status_line = ", ".join(f"{k}: {v}" for k, v in sorted(status_counts.items())) or "—"
+    status_line = ", ".join(f"{_e(k)}: {v}" for k, v in sorted(status_counts.items())) or "—"
 
     try:
         wins = get_tool_win_stats()
         top_wins = wins.get("wins_by_tool") or {}
         wins_line = (
-            ", ".join(f"{t} ({n})" for t, n in list(top_wins.items())[:3])
+            ", ".join(f"{_e(t)} ({_e(n)})" for t, n in list(top_wins.items())[:3])
             if top_wins else "—"
         )
     except Exception:
@@ -736,13 +784,13 @@ def _feedback_summary_section() -> str:
                 or r.get("pr_context") or "")[:160].replace(chr(10), " ")
         when = r["created_at"].strftime("%H:%M") if r.get("created_at") else ""
         rating = f"{r['quality_rating']}/5" if r.get("quality_rating") else "—"
-        rows += (f"<tr><td>{when}</td><td>ai</td><td>{rating}</td>"
-                 f"<td>{r.get('status', '')}</td><td>{gist}</td></tr>")
+        rows += (f"<tr><td>{when}</td><td>ai</td><td>{_e(rating)}</td>"
+                 f"<td>{_e(r.get('status', ''))}</td><td>{_e(gist)}</td></tr>")
     for s in search.get("recent", [])[:5]:
         when = s["created_at"].strftime("%H:%M") if s.get("created_at") else ""
-        mark = "<span class='ok'>+1</span>" if s.get("feedback", 0) > 0 else "<span class='fail'>-1</span>"
+        mark = "<span class='ok'>+1</span>" if (s.get("feedback") or 0) > 0 else "<span class='fail'>-1</span>"
         gist = (s.get("reason") or s.get("query_text") or "")[:160].replace(chr(10), " ")
-        rows += f"<tr><td>{when}</td><td>search</td><td>{mark}</td><td>—</td><td>{gist}</td></tr>"
+        rows += f"<tr><td>{when}</td><td>search</td><td>{mark}</td><td>—</td><td>{_e(gist)}</td></tr>"
 
     table = (f"<table><tr><th>Time</th><th>Source</th><th>Rating</th><th>Gate</th><th>Gist</th></tr>{rows}</table>"
              if rows else "<div class='muted'>No feedback entries in the window.</div>")
@@ -769,9 +817,9 @@ def _feedback_suggestions_section() -> str:
         fb_type = s.get("feedback_type") or "ranking"
         short_id = (s.get("feedback_id") or "")[:8]
         rows += (
-            f"<tr><td><b>{fb_type}</b></td>"
-            f"<td>{text[:400].replace(chr(10), ' ')}</td>"
-            f"<td>{short_id}</td></tr>"
+            f"<tr><td><b>{_e(fb_type)}</b></td>"
+            f"<td>{_e(text[:400].replace(chr(10), ' '))}</td>"
+            f"<td>{_e(short_id)}</td></tr>"
         )
     if not rows:
         return ""
@@ -792,7 +840,7 @@ def _feedback_issues_section() -> str:
     if not issues:
         return ""
     rows = "".join(
-        f"<tr><td><b>{i['issue_type']}</b></td><td>{i['summary'][:200]}</td><td>{i['created_at'].strftime('%H:%M')}</td></tr>"
+        f"<tr><td><b>{_e(i['issue_type'])}</b></td><td>{_e(i['summary'][:200])}</td><td>{i['created_at'].strftime('%H:%M')}</td></tr>"
         for i in issues
     )
     return (
@@ -802,17 +850,17 @@ def _feedback_issues_section() -> str:
 
 
 def notify_new_client(client_ip: str, path: str, user_agent: str = "", user_name: str = "", user_email: str = "") -> None:
-    who = ""
+    who_plain = ""
     if user_name or user_email:
-        who = f"{user_name} &lt;{user_email}&gt;" if user_email else user_name
+        who_plain = f"{user_name} <{user_email}>" if user_email else user_name
     send_email(
-        subject=f"[codegraph] New MCP client: {who or client_ip}",
+        subject=f"[codegraph] New MCP client: {(who_plain or client_ip)[:120]}",
         body_html=(
             _kv_table([
-                ("Client IP", f"<code>{client_ip}</code>"),
-                ("User", who or "(shared token — no attribution)"),
-                ("Path", path),
-                ("User-Agent", f"<code>{user_agent[:200]}</code>"),
+                ("Client IP", f"<code>{_e(client_ip)}</code>"),
+                ("User", _e(who_plain) if who_plain else "(shared token — no attribution)"),
+                ("Path", _e(path[:300])),
+                ("User-Agent", f"<code>{_e(user_agent[:200])}</code>"),
             ])
             + "<div class='warn'>First time this IP has successfully authenticated. "
               "If you don't recognize it, rotate <code>MCP_AUTH_TOKEN</code> immediately.</div>"

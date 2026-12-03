@@ -20,7 +20,7 @@ def _get_model():
     if _model is None:
         from sentence_transformers import CrossEncoder
 
-        model_name = os.environ.get("RERANKER_MODEL", "BAAI/bge-reranker-base")
+        model_name = os.environ.get("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
         started = time.time()
         logger.info("loading cross-encoder: %s", model_name)
         _model = CrossEncoder(model_name, max_length=512)

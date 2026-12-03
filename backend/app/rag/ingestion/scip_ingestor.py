@@ -67,14 +67,17 @@ def _short_name(scip_symbol: str) -> str:
     return name
 
 
-def build_scip_edges(scip_path: str, chunks) -> tuple[dict[str, list[tuple[str, str]]], dict]:
+def build_scip_edges(scip_path: str, chunks, index: scip_pb2.Index | None = None) -> tuple[dict[str, list[tuple[str, str]]], dict]:
     """Map SCIP references onto chunk symbol ids.
+
+    Pass an already-parsed `index` to skip re-reading the (large) file.
 
     Returns (edges, stats):
       edges: {source_symbol_id: [(target_symbol_id, "calls"|"uses"), ...]}
       stats: counts for observability
     """
-    index = parse_index(scip_path)
+    if index is None:
+        index = parse_index(scip_path)
 
     # (file, short name) -> chunk; ambiguous in-file names are skipped
     by_file_name: dict[tuple[str, str], list] = defaultdict(list)

@@ -89,6 +89,48 @@ def _ensure_schema():
                 cur.execute(
                     "CREATE INDEX IF NOT EXISTS qp_query_idx ON query_patterns(query_text)"
                 )
+                # Caller identity on externally submitted votes — the key for
+                # per-identity dedupe and daily caps (NULL = internal signal).
+                cur.execute(
+                    "ALTER TABLE search_feedback ADD COLUMN IF NOT EXISTS identity TEXT"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS sf_identity_idx ON search_feedback(identity, created_at)"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS sf_created_idx ON search_feedback(created_at)"
+                )
+                # query_patterns used to get one row per boosted hit per
+                # search — unbounded growth. One row per (query, symbol) with
+                # a hit counter instead; collapse legacy duplicates once,
+                # preserving their count, before the unique index goes on.
+                cur.execute(
+                    "ALTER TABLE query_patterns ADD COLUMN IF NOT EXISTS hit_count INT NOT NULL DEFAULT 1"
+                )
+                cur.execute(
+                    "ALTER TABLE query_patterns ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+                )
+                cur.execute(
+                    """
+                    UPDATE query_patterns q SET hit_count = d.n, last_seen = d.last_seen
+                    FROM (
+                        SELECT MIN(id) AS id, SUM(hit_count) AS n, MAX(created_at) AS last_seen
+                        FROM query_patterns
+                        GROUP BY query_text, symbol_id
+                        HAVING COUNT(*) > 1
+                    ) d
+                    WHERE q.id = d.id
+                    """
+                )
+                cur.execute(
+                    """
+                    DELETE FROM query_patterns a USING query_patterns b
+                    WHERE a.id > b.id AND a.query_text = b.query_text AND a.symbol_id = b.symbol_id
+                    """
+                )
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS qp_query_symbol_uidx ON query_patterns(query_text, symbol_id)"
+                )
             conn.commit()
         _schema_ready = True
         logger.info("Reinforcement feedback schema ready")
@@ -106,8 +148,42 @@ PSEUDO_SYMBOL_NAMES = frozenset({"file_summary", "module_exports", "fn", "let", 
 NEGATIVE_WEIGHT = 2
 
 
+# External votes (MCP submit_search_feedback, REST /simple, click-through)
+# are anonymous-ish and self-asserted — without limits one client can loop
+# +1s onto a symbol and own the ranking. One vote per identity per
+# (query, symbol) per window, and a daily cap per identity.
+VOTE_DEDUPE_HOURS = 24
+VOTE_DAILY_CAP = 100
+QUERY_TEXT_MAX = 200
+QUERY_LEVEL_KEY_MAX = 80
+
+
 def is_pseudo_symbol(symbol_id: str) -> bool:
     return symbol_id.split("::")[-1] in PSEUDO_SYMBOL_NAMES
+
+
+def normalize_query(query_text: str) -> str:
+    """Lowercased, whitespace-collapsed, length-capped query text."""
+    return " ".join((query_text or "").lower().split())[:QUERY_TEXT_MAX]
+
+
+def query_level_symbol_id(query_text: str) -> str:
+    """Pseudo symbol id for query-level gap votes. Normalized and capped so
+    trivially different spellings of one query don't each mint a new
+    symbol_reinforcement row."""
+    return f"_query_level:{normalize_query(query_text)[:QUERY_LEVEL_KEY_MAX]}"
+
+
+def is_known_symbol(symbol_id: str) -> bool:
+    """True only if the symbol exists in the graph index. Index errors count
+    as unknown — a vote we can't verify must not move a weight."""
+    try:
+        from app.rag.retrieval.graph import graph_index
+
+        return bool(graph_index.has_symbol(symbol_id))
+    except Exception:
+        logger.debug("symbol existence check failed for %s", symbol_id, exc_info=True)
+        return False
 
 
 def record_feedback(
@@ -117,28 +193,63 @@ def record_feedback(
     feedback: int,
     reason: str | None = None,
     update_expansion: bool = True,
-) -> None:
+    identity: str | None = None,
+) -> str:
     """Store a single feedback signal (+1 positive, -1 negative).
 
     update_expansion=False skips the query_expansion write — used for internal
     sync paths (pseudo-queries like '_ai_feedback') so they don't pollute the
-    expansion table for real queries."""
+    expansion table for real queries.
+
+    identity: set for EXTERNAL votes (the caller's per-user key id or client
+    IP). Enables dedupe (one vote per identity per query+symbol within
+    VOTE_DEDUPE_HOURS) and the VOTE_DAILY_CAP. Internal signals pass None.
+
+    Returns "recorded", "duplicate", "rate_limited", or "rejected"."""
     if is_pseudo_symbol(symbol_id):
         logger.info(
             "Rejected feedback on pseudo-symbol %s — index artifacts are not rankable",
             symbol_id,
         )
-        return
+        return "rejected"
     _ensure_schema()
     fb = 1 if feedback > 0 else -1
+    if identity is not None:
+        query_text = (query_text or "")[:QUERY_TEXT_MAX]
     with _connect() as conn:
         with conn.cursor() as cur:
+            if identity is not None:
+                # Serialize this identity's votes so check-then-insert is
+                # atomic — two concurrent duplicates can't both pass.
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (identity,))
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS n FROM search_feedback
+                    WHERE identity = %s AND symbol_id = %s
+                      AND lower(btrim(regexp_replace(query_text, '\\s+', ' ', 'g'))) = %s
+                      AND created_at > NOW() - make_interval(hours => %s)
+                    """,
+                    (identity, symbol_id, normalize_query(query_text), VOTE_DEDUPE_HOURS),
+                )
+                if cur.fetchone()["n"] > 0:
+                    logger.info("Duplicate vote dropped: identity=%s symbol=%s", identity, symbol_id)
+                    return "duplicate"
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS n FROM search_feedback
+                    WHERE identity = %s AND created_at > NOW() - INTERVAL '24 hours'
+                    """,
+                    (identity,),
+                )
+                if cur.fetchone()["n"] >= VOTE_DAILY_CAP:
+                    logger.warning("Vote cap reached for identity=%s — dropping vote", identity)
+                    return "rate_limited"
             cur.execute(
                 """
-                INSERT INTO search_feedback (query_text, symbol_id, original_score, feedback, reason)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO search_feedback (query_text, symbol_id, original_score, feedback, reason, identity)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
-                (query_text, symbol_id, original_score, fb, reason),
+                (query_text, symbol_id, original_score, fb, reason, identity),
             )
             cur.execute(
                 """
@@ -187,6 +298,7 @@ def record_feedback(
                 )
         conn.commit()
     logger.info("Feedback recorded: query=%r symbol=%s feedback=%+d", query_text[:60], symbol_id, fb)
+    return "recorded"
 
 
 def compute_boost_weight(positive: int, negative: int) -> float:
@@ -205,28 +317,6 @@ def compute_boost_weight(positive: int, negative: int) -> float:
     if total <= 0:
         return 0.0
     return (positive - neg) / (total + 5)
-
-
-def recompute_all_boost_weights() -> int:
-    """One-shot backfill: recompute boost_weight from stored vote counts.
-
-    Used after formula changes to correct existing rows. Returns row count.
-    NOTE: keep the expression in sync with compute_boost_weight().
-    """
-    _ensure_schema()
-    with _connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE symbol_reinforcement
-                SET boost_weight = (positive_count - negative_count)::FLOAT
-                                   / (positive_count + negative_count + 5)
-                """
-            )
-            count = cur.rowcount
-        conn.commit()
-    logger.info("Recomputed boost weights for %d symbols", count)
-    return count
 
 
 def get_boost_weights() -> dict[str, float]:
@@ -310,17 +400,24 @@ def get_reinforcement_stats() -> dict[str, object]:
 
 
 def record_query_pattern(query_text: str, helpful_symbols: list[str]) -> None:
-    """Record which symbols were helpful for a given query (Idea 9)."""
+    """Record which symbols were helpful for a given query (Idea 9).
+
+    Upserts one row per (query, symbol) and bumps hit_count — never one row
+    per search."""
     _ensure_schema()
     if not helpful_symbols:
         return
+    query_text = (query_text or "")[:QUERY_TEXT_MAX]
     with _connect() as conn:
         with conn.cursor() as cur:
-            for sid in helpful_symbols:
+            for sid in dict.fromkeys(helpful_symbols):
                 cur.execute(
                     """
-                    INSERT INTO query_patterns (query_text, symbol_id, was_helpful)
-                    VALUES (%s, %s, TRUE)
+                    INSERT INTO query_patterns (query_text, symbol_id, was_helpful, hit_count, last_seen)
+                    VALUES (%s, %s, TRUE, 1, NOW())
+                    ON CONFLICT (query_text, symbol_id) DO UPDATE SET
+                        hit_count = query_patterns.hit_count + 1,
+                        last_seen = EXCLUDED.last_seen
                     """,
                     (query_text, sid),
                 )
@@ -339,7 +436,7 @@ def get_similar_query_boosts(query_text: str, limit: int = 5) -> dict[str, float
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT DISTINCT symbol_id, COUNT(*) AS freq
+                SELECT symbol_id, SUM(hit_count) AS freq
                 FROM query_patterns
                 WHERE was_helpful = TRUE
                   AND (LOWER(query_text) = %s OR LOWER(query_text) LIKE %s)
@@ -386,3 +483,35 @@ def get_search_feedback_window(hours: int = 24, limit: int = 10) -> dict[str, ob
                 "negative": counts["negative"],
                 "recent": cur.fetchall(),
             }
+
+
+def prune_old_rows(retention_days: int = 180) -> dict[str, int]:
+    """Retention: drop raw vote rows, query patterns, and query-level gap
+    pseudo-symbols older than the window. Aggregated symbol weights for real
+    symbols are kept — they already absorbed the votes."""
+    _ensure_schema()
+    deleted: dict[str, int] = {}
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM search_feedback WHERE created_at < NOW() - make_interval(days => %s)",
+                (retention_days,),
+            )
+            deleted["search_feedback"] = cur.rowcount
+            cur.execute(
+                "DELETE FROM query_patterns WHERE last_seen < NOW() - make_interval(days => %s)",
+                (retention_days,),
+            )
+            deleted["query_patterns"] = cur.rowcount
+            cur.execute(
+                """
+                DELETE FROM symbol_reinforcement
+                WHERE symbol_id LIKE '\\_query\\_level:%%'
+                  AND last_updated < NOW() - make_interval(days => %s)
+                """,
+                (retention_days,),
+            )
+            deleted["query_level_symbols"] = cur.rowcount
+        conn.commit()
+    logger.info("Feedback retention prune: %s", deleted)
+    return deleted

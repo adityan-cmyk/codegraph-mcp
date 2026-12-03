@@ -166,6 +166,24 @@ def complete_build(
     logger.info("Build %s completed and marked active", build_id)
 
 
+def fail_build(build_id: str, reason: str) -> None:
+    """Mark a build that crashed mid-way as failed — it never went active."""
+    _ensure_schema()
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE build_registry SET
+                    status = 'failed', completed_at = %s,
+                    metadata = metadata || jsonb_build_object('failure_reason', %s::text)
+                WHERE build_id = %s AND status = 'building'
+                """,
+                (datetime.now(UTC), reason[:500], build_id),
+            )
+        conn.commit()
+    logger.warning("Build %s marked failed: %s", build_id, reason[:200])
+
+
 def get_active_build() -> dict | None:
     """Get the current active build."""
     _ensure_schema()

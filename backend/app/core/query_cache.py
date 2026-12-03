@@ -15,14 +15,20 @@ Design:
   - TTL: caller-suggested, hard-capped at MAX_TTL (4h). Entries also register
     in a per-tag "expires" sorted set so the tag index self-cleans instead of
     leaking keys forever.
-  - Metrics: hits/misses/errors/sizes exported to Prometheus for the admin
+  - Metrics: hits/misses/errors exported to Prometheus for the admin
     dashboard; stats() returns the same numbers for the REST surface.
+    bytes_written_total is a cumulative write counter (entries expire on
+    their own), NOT current cache size — use redis_info for that.
+  - Backoff: after a failed connect, no reconnect attempt for
+    _RECONNECT_BACKOFF_SEC — a dead Redis costs one 2s timeout per 30s,
+    not one per call.
 """
 
 import hashlib
 import json
 import logging
 import threading
+import time
 import zlib
 
 logger = logging.getLogger(__name__)
@@ -30,22 +36,24 @@ logger = logging.getLogger(__name__)
 _CLIENT = None
 _CLIENT_LOCK = threading.Lock()
 _ENABLED = True  # degrades to no-op automatically when Redis is unreachable
+_RECONNECT_BACKOFF_SEC = 30.0
+_NEXT_CONNECT_AT = 0.0  # monotonic; connect attempts are skipped before this
 
 MAX_TTL = 4 * 3600  # hard cap — nothing lives longer than 4 hours
 _PREFIX = "cg"
 _MAGIC_COMPRESSED = b"Z1:"
 
 # in-process stats (mirrored to prometheus lazily)
-_STATS = {"hits": 0, "misses": 0, "errors": 0, "sets": 0, "tag_invalidations": 0, "bytes_stored": 0}
+_STATS = {"hits": 0, "misses": 0, "errors": 0, "sets": 0, "tag_invalidations": 0, "bytes_written_total": 0}
 _STATS_LOCK = threading.Lock()
 
 
 def _get_client():
-    global _CLIENT
+    global _CLIENT, _NEXT_CONNECT_AT
     if not _ENABLED:
         return None
     with _CLIENT_LOCK:
-        if _CLIENT is None:
+        if _CLIENT is None and time.monotonic() >= _NEXT_CONNECT_AT:
             try:
                 import redis  # type: ignore
 
@@ -57,6 +65,8 @@ def _get_client():
                 _CLIENT.ping()
             except Exception:
                 _CLIENT = None  # Redis down/absent — cache simply stays off
+                _NEXT_CONNECT_AT = time.monotonic() + _RECONNECT_BACKOFF_SEC
+                logger.debug("query cache: Redis unreachable, retry in %ss", _RECONNECT_BACKOFF_SEC, exc_info=True)
     return _CLIENT
 
 
@@ -64,9 +74,7 @@ def _bump(stat: str, n: int = 1) -> None:
     with _STATS_LOCK:
         _STATS[stat] += n
     try:
-        from app.core.prom_metrics import (
-            QUERY_CACHE_HITS, QUERY_CACHE_MISSES, QUERY_CACHE_ERRORS, QUERY_CACHE_BYTES,
-        )
+        from app.core.prom_metrics import QUERY_CACHE_HITS, QUERY_CACHE_MISSES, QUERY_CACHE_ERRORS
 
         if stat == "hits":
             QUERY_CACHE_HITS.inc()
@@ -74,7 +82,6 @@ def _bump(stat: str, n: int = 1) -> None:
             QUERY_CACHE_MISSES.inc()
         elif stat == "errors":
             QUERY_CACHE_ERRORS.inc()
-        QUERY_CACHE_BYTES.set(_STATS["bytes_stored"])
     except Exception:
         logger.debug("non-fatal error swallowed", exc_info=True)
 
@@ -133,11 +140,20 @@ def cache_set(tool: str, args: dict, payload: dict, ttl: int = 300, tags: list[s
         blob = compressed if len(compressed) < len(data) else data
         client.set(key, blob, ex=ttl)
         for tag in tags or []:
-            client.sadd(_tag_key(tag), key)
-            client.expire(_tag_key(tag), ttl)  # tag index dies with its entries
+            tag_key = _tag_key(tag)
+            client.sadd(tag_key, key)
+            # tag index dies with its LONGEST-lived entry: never shorten an
+            # existing TTL, or a short entry orphans longer ones from
+            # invalidate_tags(). ttl() is -1 (no expiry) / -2 (missing).
+            try:
+                existing = int(client.ttl(tag_key))
+            except Exception:
+                existing = -2
+            if existing == -1 or existing < ttl:
+                client.expire(tag_key, ttl)
         with _STATS_LOCK:
             _STATS["sets"] += 1
-            _STATS["bytes_stored"] += len(blob)
+            _STATS["bytes_written_total"] += len(blob)
     except Exception:
         _bump("errors")
 

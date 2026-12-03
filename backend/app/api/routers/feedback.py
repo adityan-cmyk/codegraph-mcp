@@ -3,11 +3,14 @@
 External opencode agents that use our MCP tools can POST their post-analysis
 feedback here. The feedback is stored in Postgres (not consumed immediately)
 and later evaluated by the reinforcement agent's quality gate.
+
+Handlers are plain `def`: the stores use synchronous psycopg, and FastAPI
+runs sync handlers in its threadpool instead of blocking the event loop.
 """
 
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from app.rag.reinforcement import ai_feedback_store, build_registry, feedback_store
@@ -48,8 +51,19 @@ class SimpleFeedbackRequest(BaseModel):
     reason: str = ""
 
 
+def _caller_identity(request: Request) -> str:
+    """Vote attribution: the per-user key id when the request carries one,
+    else the client address. Never the self-asserted client_id."""
+    user = getattr(request.state, "user", None)
+    if isinstance(user, dict) and user.get("id") is not None:
+        return f"rest-user-{user['id']}"
+    from app.core.client_ip import client_ip
+
+    return f"rest-ip-{client_ip(request)}"
+
+
 @router.post("/ai")
-async def submit_ai_feedback(req: AIFeedbackRequest) -> dict[str, object]:
+def submit_ai_feedback(req: AIFeedbackRequest) -> dict[str, object]:
     """Submit post-analysis feedback from an external AI agent.
 
     This is the main endpoint for opencode clients to report what they thought
@@ -77,60 +91,68 @@ async def submit_ai_feedback(req: AIFeedbackRequest) -> dict[str, object]:
 
 
 @router.post("/simple")
-async def submit_simple_feedback(req: SimpleFeedbackRequest) -> dict[str, object]:
-    """Submit simple per-symbol feedback (lightweight version)."""
-    feedback_store.record_feedback(
+def submit_simple_feedback(req: SimpleFeedbackRequest, request: Request) -> dict[str, object]:
+    """Submit simple per-symbol feedback (lightweight version).
+
+    Votes must name a symbol in the graph index, and are deduped / capped per
+    caller identity (see feedback_store.record_feedback)."""
+    if req.feedback == 0:
+        return {"status": "rejected", "reason": "feedback must be 1 or -1"}
+    if not feedback_store.is_known_symbol(req.symbol_id):
+        return {
+            "status": "rejected",
+            "reason": f"symbol_id '{req.symbol_id[:200]}' is not in the index",
+            "symbol_id": req.symbol_id,
+        }
+    status = feedback_store.record_feedback(
         query_text=req.query_text,
         symbol_id=req.symbol_id,
         original_score=req.original_score,
         feedback=req.feedback,
-        reason=req.reason or None,
+        reason=req.reason[:500] or None,
+        identity=_caller_identity(request),
     )
-    return {"status": "recorded", "query_text": req.query_text, "symbol_id": req.symbol_id}
+    return {"status": status, "query_text": req.query_text[:200], "symbol_id": req.symbol_id}
 
 
 @router.get("/ai/stats")
-async def get_ai_feedback_stats() -> dict[str, object]:
+def get_ai_feedback_stats() -> dict[str, object]:
     """Get AI feedback statistics — counts by status, average scores."""
     return ai_feedback_store.get_feedback_stats()
 
 
 @router.get("/build/stats")
-async def get_build_stats() -> dict[str, object]:
+def get_build_stats() -> dict[str, object]:
     """Get build registry statistics — active builds, rollbacks, quality scores."""
     return build_registry.get_build_stats()
 
 
 @router.get("/build/history")
-async def get_build_history() -> list[dict]:
+def get_build_history() -> list[dict]:
     """Get build history — all builds with their status and quality scores."""
     return build_registry.get_build_history()
 
 
-_EVALUATION_RUNNING = False
-
-
 @router.post("/evaluate")
-async def evaluate_pending_feedback() -> dict[str, object]:
-    """Run quality gating on pending AI feedback. Accepts or rejects each entry."""
-    global _EVALUATION_RUNNING
-    if _EVALUATION_RUNNING:
+def evaluate_pending_feedback() -> dict[str, object]:
+    """Run quality gating on pending AI feedback. Accepts or rejects each entry.
+
+    Shares ai_feedback_store.EVALUATION_LOCK with the reinforcement agent's
+    tick, so a manual run never overlaps the background one."""
+    result = ai_feedback_store.evaluate_pending_feedback()
+    if result.get("busy"):
         return {"error": "evaluation already in progress — the decision model processes one entry at a time; wait for the current batch"}
-    _EVALUATION_RUNNING = True
-    try:
-        return ai_feedback_store.evaluate_pending_feedback()
-    finally:
-        _EVALUATION_RUNNING = False
+    return result
 
 
 @router.get("/reinforcement/stats")
-async def get_reinforcement_stats() -> dict[str, object]:
+def get_reinforcement_stats() -> dict[str, object]:
     """Get reinforcement learning statistics — boost weights, query expansions."""
     return feedback_store.get_reinforcement_stats()
 
 
 @router.post("/build/rollback")
-async def rollback_build(reason: str = "manual rollback") -> dict[str, object]:
+def rollback_build(reason: str = "manual rollback") -> dict[str, object]:
     """Rollback to the previous build — restores old Weaviate collection and Neo4j gen.
 
     This is the idempotency mechanism: if a new build produces worse results,

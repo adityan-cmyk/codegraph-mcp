@@ -20,6 +20,13 @@ ENV HF_HOME=/models
 
 COPY server.py .
 
+# Non-root. /models is created owned by the app user so a NEW reranker_models
+# volume inherits that ownership; a volume created by an older root image
+# needs a one-time chown (see docs/operations.md).
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser \
+    && mkdir -p /models && chown appuser:appuser /models
+USER appuser
+
 EXPOSE 8001
 
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]

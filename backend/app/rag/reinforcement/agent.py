@@ -7,6 +7,7 @@ Runs a background loop that:
 4. Monitors active build quality vs parent build quality
 5. Triggers rollback if build quality regresses
 6. Logs quality metrics
+7. Prunes old feedback/email rows (retention), at most once a day
 
 The agent does NOT retrain the embedding model. Instead it applies
 a reranking layer on top of Weaviate results using learned weights,
@@ -23,13 +24,18 @@ logger = logging.getLogger(__name__)
 
 _AGENT_INTERVAL = 300  # 5 minutes
 _ROLLBACK_THRESHOLD = 0.15  # if new build score is 15%+ worse than parent, rollback
-_RERANK_THRESHOLD = 5  # trigger reranking refresh at 5 accepted feedbacks
 _AUTOBUILD_THRESHOLD = 10  # trigger full rebuild at 10 accepted feedbacks
 _REBUILD_LOCK = threading.Lock()
-_RERANK_LOCK = threading.Lock()
 _RUNNING = False
 _THREAD: threading.Thread | None = None
-_last_rerank_count = 0
+
+# Retention: raw vote rows and terminal AI feedback are kept 180 days, the
+# email audit log 90. Run at most once a day (first tick after start, then
+# daily) — the DELETEs are idempotent so a restart re-running one is harmless.
+_PRUNE_INTERVAL_SEC = 24 * 3600
+_FEEDBACK_RETENTION_DAYS = 180
+_EMAIL_LOG_RETENTION_DAYS = 90
+_last_prune_at: float | None = None
 
 
 _AUTOBUILD_COOLDOWN_SEC = 6 * 3600
@@ -51,7 +57,10 @@ def _autobuild_on_cooldown() -> bool:
         age = _time.time() - created.timestamp()
         return 0 <= age < _AUTOBUILD_COOLDOWN_SEC
     except Exception:
-        return False
+        # Fail safe: if we can't tell when the last build ran, don't start
+        # a ~100-minute rebuild on a guess.
+        logger.warning("Auto-build cooldown check failed — treating as on cooldown", exc_info=True)
+        return True
 
 
 def _trigger_rebuild(feedback_entries: list[dict]) -> None:
@@ -76,15 +85,20 @@ def _trigger_rebuild(feedback_entries: list[dict]) -> None:
         from app.rag.indexing_service import reindex_semantic_only
         result = reindex_semantic_only()
 
-        if result is not None:
-            notify_build_completed(
-                "semantic-rebuild",
-                graph_nodes=result.graph_nodes,
-                graph_edges=result.graph_edges,
-                semantic_documents=result.symbols_indexed,
-                duration_sec=_time.time() - _start,
-                trigger="reinforcement_autobuild",
-            )
+        if result is None:
+            # No build happened (skipped / refused) — the feedback was not
+            # consumed by anything; leave it accepted for the next trigger.
+            logger.warning("Auto-triggered rebuild returned no result — feedback left unconsumed")
+            return
+
+        notify_build_completed(
+            "semantic-rebuild",
+            graph_nodes=result.graph_nodes,
+            graph_edges=result.graph_edges,
+            semantic_documents=result.symbols_indexed,
+            duration_sec=_time.time() - _start,
+            trigger="reinforcement_autobuild",
+        )
 
         from app.rag.reinforcement import build_registry
         active = build_registry.get_active_build()
@@ -104,10 +118,10 @@ def _agent_tick():
     # 1. Evaluate pending AI feedback through quality gate
     try:
         result = ai_feedback_store.evaluate_pending_feedback()
-        if result["evaluated"] > 0:
+        if result.get("evaluated", 0) > 0:
             logger.info(
                 "Reinforcement: evaluated %d feedback entries (%d accepted, %d rejected)",
-                result["evaluated"], result["accepted"], result["rejected"],
+                result["evaluated"], result.get("accepted", 0), result.get("rejected", 0),
             )
     except Exception:
         logger.warning("Feedback evaluation failed", exc_info=True)
@@ -175,6 +189,12 @@ def _agent_tick():
         logger.warning("Signal extraction failed", exc_info=True)
 
     # 3. Incremental feedback consumption (Idea 5)
+    #    There is deliberately no separate "rerank refresh" step: step 2
+    #    already applies each accepted entry's signals exactly once (DB
+    #    watermark), and semantic_search reads boost weights live on every
+    #    query — the re-sort is always current. The old 5-threshold refresh
+    #    re-recorded the same votes (and again after every restart, since its
+    #    counter lived in-process), double-counting them.
     try:
         stats = ai_feedback_store.get_feedback_stats()
         unconsumed = stats.get("unconsumed_accepted", 0)
@@ -189,32 +209,8 @@ def _agent_tick():
                 logger.info("Reinforcement: %d unconsumed accepted feedbacks, but auto-build is on cooldown", unconsumed)
             else:
                 logger.info("Reinforcement: %d unconsumed accepted feedbacks >= threshold %d — triggering full rebuild", unconsumed, _AUTOBUILD_THRESHOLD)
-                accepted_entries = ai_feedback_store.get_accepted_feedback(limit=_AUTOBUILD_THRESHOLD)
+                accepted_entries = ai_feedback_store.get_accepted_feedback(limit=unconsumed)
                 _trigger_rebuild(accepted_entries)
-                global _last_rerank_count
-                _last_rerank_count = 0
-
-        # At 5 (and not yet at 10): reranking refresh (no re-embedding, just re-sort)
-        elif unconsumed >= _RERANK_THRESHOLD and unconsumed > _last_rerank_count:
-            if _RERANK_LOCK.acquire(blocking=False):
-                try:
-                    logger.info("Reinforcement: %d unconsumed accepted feedbacks >= rerank threshold %d — refreshing reranking weights", unconsumed, _RERANK_THRESHOLD)
-                    accepted = ai_feedback_store.get_accepted_feedback(limit=unconsumed)
-                    signals = ai_feedback_store.extract_symbol_signals_from_feedback(accepted)
-                    if signals:
-                        for symbol_id, weight in signals.items():
-                            feedback_store.record_feedback(
-                                query_text="_rerank_refresh",
-                                symbol_id=symbol_id,
-                                original_score=0.5,
-                                feedback=1 if weight > 0 else -1,
-                                reason=f"Reranking refresh signal (weight={weight:.3f})",
-                                update_expansion=False,
-                            )
-                    _last_rerank_count = unconsumed
-                    logger.info("Reinforcement: reranking weights refreshed with %d signals", len(signals))
-                finally:
-                    _RERANK_LOCK.release()
     except Exception:
         logger.warning("Auto-build check failed", exc_info=True)
 
@@ -248,6 +244,35 @@ def _agent_tick():
             )
     except Exception:
         logger.warning("Stats logging failed", exc_info=True)
+
+    # 6. Retention prune, at most daily
+    _maybe_prune()
+
+
+def _maybe_prune() -> None:
+    global _last_prune_at
+    import os
+
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return  # never DELETE from a tick driven by tests
+    now = time.monotonic()
+    if _last_prune_at is not None and now - _last_prune_at < _PRUNE_INTERVAL_SEC:
+        return
+    _last_prune_at = now
+    try:
+        feedback_store.prune_old_rows(retention_days=_FEEDBACK_RETENTION_DAYS)
+    except Exception:
+        logger.warning("Search feedback prune failed", exc_info=True)
+    try:
+        ai_feedback_store.prune_old_rows(retention_days=_FEEDBACK_RETENTION_DAYS)
+    except Exception:
+        logger.warning("AI feedback prune failed", exc_info=True)
+    try:
+        from app.core.notifications import prune_email_log
+
+        prune_email_log(retention_days=_EMAIL_LOG_RETENTION_DAYS)
+    except Exception:
+        logger.warning("Email log prune failed", exc_info=True)
 
 
 def _agent_loop():

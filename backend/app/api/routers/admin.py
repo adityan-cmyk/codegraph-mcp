@@ -12,21 +12,36 @@ Login brute-force is bucket-limited per IP.
 
 import hmac
 import json
+import logging
+import threading
 
 from fastapi import APIRouter, HTTPException, Request
 
+from app.core.client_ip import client_ip
 from app.core.config import settings
-from app.core.token_bucket import take_tokens
+from app.core.token_bucket import peek_tokens, take_tokens
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 _SETTING_BUCKETS = ["mcp_capacity", "mcp_refill"]  # known tunables
+_ADMIN_LOGIN_CAPACITY = 10
+_ADMIN_LOGIN_REFILL_PER_SEC = 10 / 600
 
 
 def _require_admin_token(request: Request) -> None:
     token = getattr(settings, "admin_panel_token", "") or ""
     if not token:
         raise HTTPException(status_code=503, detail="admin panel token not configured")
+    # brute-force bucket: 10 FAILED attempts per 10 minutes per IP. Checked
+    # first (a locked-out IP is refused even with the right token), but only
+    # spent on failure — legit panel polling must never lock its own admin out.
+    bucket_key = f"admin-login:{client_ip(request)}"
+    allowed, retry = peek_tokens(bucket_key)
+    if not allowed:
+        raise HTTPException(status_code=429, detail="too many admin auth attempts",
+                            headers={"Retry-After": str(int(retry))})
     provided = request.headers.get("authorization", "")
     key = request.headers.get("x-admin-key", "")
     ok = False
@@ -34,13 +49,8 @@ def _require_admin_token(request: Request) -> None:
         ok = hmac.compare_digest(provided[7:], token)
     elif key:
         ok = hmac.compare_digest(key, token)
-    # brute-force bucket: 10 attempts per 10 minutes per IP
-    ip = request.client.host if request.client else "unknown"
-    allowed, retry = take_tokens(f"admin-login:{ip}", 10, 10 / 600)
-    if not allowed:
-        raise HTTPException(status_code=429, detail="too many admin auth attempts",
-                            headers={"Retry-After": str(int(retry))})
     if not ok:
+        take_tokens(bucket_key, _ADMIN_LOGIN_CAPACITY, _ADMIN_LOGIN_REFILL_PER_SEC)
         raise HTTPException(status_code=401, detail="admin token required")
 
 
@@ -54,20 +64,37 @@ def _connect():
     return psycopg.connect(settings.postgres_dsn, row_factory=dict_row, connect_timeout=3)
 
 
+_schema_ready = False
+_schema_lock = threading.Lock()
+
+
 def _settings_store():
-    """Tiny key/value store in Postgres for runtime-tunable settings."""
-    with _connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS admin_settings (
-                    key TEXT PRIMARY KEY,
-                    value JSONB NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-                """
-            )
-    return _connect()
+    """Tiny key/value store in Postgres for runtime-tunable settings.
+
+    Schema DDL runs once per process (not on every read — get_setting sits
+    on the MCP rate-limit path); one connection per call."""
+    global _schema_ready
+    conn = _connect()
+    if not _schema_ready:
+        with _schema_lock:
+            if not _schema_ready:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS admin_settings (
+                                key TEXT PRIMARY KEY,
+                                value JSONB NOT NULL,
+                                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                            )
+                            """
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.close()
+                    raise
+                _schema_ready = True
+    return conn
 
 
 def get_setting(key: str, default):
@@ -78,6 +105,7 @@ def get_setting(key: str, default):
                 row = cur.fetchone()
         return row["value"] if row else default
     except Exception:
+        logger.debug("admin setting %s unreadable — using default", key, exc_info=True)
         return default
 
 

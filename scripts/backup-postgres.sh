@@ -5,7 +5,7 @@
 #
 # The restore test runs after every dump: restores into a scratch database,
 # counts rows in the key tables, drops it. An untested backup is a hope,
-# not a backup.
+# not a backup. Every failure (dump, restore, staleness) mails an alert.
 
 export PATH=/usr/bin:/bin:/usr/local/bin:$HOME/.local/bin
 set -euo pipefail
@@ -14,26 +14,36 @@ LOG=logs/backup.log
 BACKUP_DIR=backups/postgres
 CONTAINER=oncall-postgres
 DB=oncall
-USER=oncall
+SCRATCH_DB=oncall_restore_test
 KEEP_DAYS=7
+. scripts/common.sh
+PG_USER="$(env_get POSTGRES_USER)"
+PG_USER="${PG_USER:-oncall}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
 alert() {
-    docker exec oncall-backend python -c "
-from app.core.notifications import send_email
-send_email(subject='''$1''', body_html='<div>$2</div>')
-" >> "$LOG" 2>&1 || true
+    send_alert "$1" "$2" >> "$LOG" 2>&1 || log "ALERT EMAIL FAILED for: $1"
 }
 
 mkdir -p "$BACKUP_DIR"
 STAMP=$(date +%Y%m%d-%H%M%S)
 DUMP="$BACKUP_DIR/oncall-$STAMP.sql.gz"
 
+# Staleness check FIRST — independent of whether tonight's dump works, so a
+# cron that ran but kept failing (or a dump that hangs) still pages.
+if [ "$(find "$BACKUP_DIR" -name "oncall-*.sql.gz" | wc -l)" -gt 0 ] \
+   && [ "$(find "$BACKUP_DIR" -name "oncall-*.sql.gz" -mmin -1500 | wc -l)" -eq 0 ]; then
+    log "STALE — no backup newer than 25h before this run"
+    alert "[codegraph ALERT] Postgres backup is stale" "No backup newer than 25h found in $BACKUP_DIR at the start of run $STAMP. Check the backup cron and logs/backup.log."
+fi
+
 log "dumping to $DUMP"
-if ! docker exec "$CONTAINER" pg_dump -U "$USER" "$DB" | gzip > "$DUMP"; then
+if ! docker exec "$CONTAINER" pg_dump -U "$PG_USER" "$DB" 2>> "$LOG" | gzip > "$DUMP" || ! gzip -t "$DUMP" 2>> "$LOG"; then
+    # a partial file would look like a fresh backup to the staleness check
+    rm -f "$DUMP"
     log "BACKUP FAILED — pg_dump error"
-    alert "[codegraph ALERT] Postgres backup FAILED" "pg_dump failed at $STAMP. Check logs/backup.log and $DUMP."
+    alert "[codegraph ALERT] Postgres backup FAILED" "pg_dump failed at $STAMP. Check logs/backup.log."
     exit 1
 fi
 
@@ -41,13 +51,23 @@ SIZE=$(du -h "$DUMP" | cut -f1)
 log "dump complete ($SIZE) — running restore test"
 
 # Restore test: load into a scratch DB and count the tables that matter.
-VERIFY=$(docker exec -i "$CONTAINER" psql -U "$USER" -d postgres -v ON_ERROR_STOP=0 <<SQL
-DROP DATABASE IF EXISTS oncall_restore_test;
-CREATE DATABASE oncall_restore_test;
-SQL
-)
-gunzip -c "$DUMP" | docker exec -i "$CONTAINER" psql -U "$USER" -d oncall_restore_test -q > /dev/null 2>&1 || true
-COUNTS=$(docker exec -i "$CONTAINER" psql -U "$USER" -d oncall_restore_test -t -A <<SQL
+# ON_ERROR_STOP=1 everywhere — a restore that errors halfway is a FAILED
+# test, not a pass with fewer rows. The scratch DB is dropped on every exit.
+psql_q() { docker exec -i "$CONTAINER" psql -U "$PG_USER" -v ON_ERROR_STOP=1 "$@"; }
+drop_scratch() { psql_q -d postgres -q -c "DROP DATABASE IF EXISTS $SCRATCH_DB;" >> "$LOG" 2>&1 || log "could not drop $SCRATCH_DB"; }
+restore_failed() {
+    log "RESTORE TEST FAILED — $1"
+    alert "[codegraph ALERT] Postgres restore test FAILED" "Backup $STAMP ($SIZE): $1. The dump is kept but is NOT verified restorable. Check logs/backup.log."
+    exit 1
+}
+trap drop_scratch EXIT
+
+psql_q -d postgres -q -c "DROP DATABASE IF EXISTS $SCRATCH_DB;" >> "$LOG" 2>&1 \
+    && psql_q -d postgres -q -c "CREATE DATABASE $SCRATCH_DB;" >> "$LOG" 2>&1 \
+    || restore_failed "could not create scratch database"
+gunzip -c "$DUMP" | psql_q -d "$SCRATCH_DB" -q > /dev/null 2>> "$LOG" \
+    || restore_failed "psql restore errored (see log)"
+COUNTS=$(psql_q -d "$SCRATCH_DB" -t -A 2>> "$LOG" <<SQL
 SELECT 'search_feedback:' || COUNT(*) FROM search_feedback
 UNION ALL SELECT 'ai_feedback:' || COUNT(*) FROM ai_feedback
 UNION ALL SELECT 'symbol_reinforcement:' || COUNT(*) FROM symbol_reinforcement
@@ -55,13 +75,12 @@ UNION ALL SELECT 'build_registry:' || COUNT(*) FROM build_registry
 UNION ALL SELECT 'code_observations:' || COUNT(*) FROM code_observations
 UNION ALL SELECT 'index_snapshot:' || COUNT(*) FROM index_snapshots;
 SQL
-)
-docker exec "$CONTAINER" psql -U "$USER" -d postgres -q -c "DROP DATABASE IF EXISTS oncall_restore_test;"
+) || restore_failed "row-count query failed — a key table is missing from the restore"
+drop_scratch
+trap - EXIT
 
 if echo "$COUNTS" | grep -q "index_snapshot:0"; then
-    log "RESTORE TEST FAILED — snapshot table empty after restore"
-    alert "[codegraph ALERT] Postgres restore test FAILED" "Backup $STAMP ($SIZE) restored but index_snapshots is empty — the dump may be incomplete. Check logs/backup.log."
-    exit 1
+    restore_failed "restored but index_snapshots is empty — the dump may be incomplete"
 fi
 
 log "restore test passed: $(echo "$COUNTS" | tr '\n' ' ')"
@@ -69,12 +88,6 @@ log "restore test passed: $(echo "$COUNTS" | tr '\n' ' ')"
 # Retention: keep KEEP_DAYS of dailies.
 DELETED=$(find "$BACKUP_DIR" -name "oncall-*.sql.gz" -mtime +$KEEP_DAYS -print -delete | wc -l)
 log "retention: removed $DELETED old dumps"
-
-# Alert if the newest backup is ever >25h old (cron died silently?)
-LATEST=$(find "$BACKUP_DIR" -name "oncall-*.sql.gz" -mmin -1500 | wc -l)
-if [ "$LATEST" -eq 0 ]; then
-    alert "[codegraph ALERT] Postgres backup is stale" "No backup newer than 25h found in $BACKUP_DIR. Check the backup cron."
-fi
 
 # Off-site copy — OPTIONAL, disabled by default.
 # Backups on the same machine as Postgres die with the machine. To make them
@@ -85,8 +98,8 @@ fi
 #                                              SSH key must already work)
 # Read via grep (not `source .env`) so unrelated .env content can never
 # break the backup path.
-OFFSITE_BACKUP_ENABLED=$(grep -E '^OFFSITE_BACKUP_ENABLED=' .env 2>/dev/null | cut -d= -f2 || true)
-OFFSITE_BACKUP_TARGET=$(grep -E '^OFFSITE_BACKUP_TARGET=' .env 2>/dev/null | cut -d= -f2 || true)
+OFFSITE_BACKUP_ENABLED=$(env_get OFFSITE_BACKUP_ENABLED)
+OFFSITE_BACKUP_TARGET=$(env_get OFFSITE_BACKUP_TARGET)
 if [ "${OFFSITE_BACKUP_ENABLED:-false}" = "true" ] && [ -n "${OFFSITE_BACKUP_TARGET:-}" ]; then
     log "off-site copy to $OFFSITE_BACKUP_TARGET"
     COPIED=""

@@ -26,3 +26,15 @@ class IndexMetadataRepository(ABC):
         symbol_set_hash: str = "",
     ) -> None:
         raise NotImplementedError
+
+    def update_last_indexed_commit(self, commit: str) -> None:
+        """Move the active snapshot's commit pointer without rewriting it."""
+        raise NotImplementedError
+
+    # Durable serving pointers (active Weaviate collection, ...). Backends
+    # without persistence return None and callers fall back to heuristics.
+    def get_meta(self, key: str) -> str | None:
+        return None
+
+    def set_meta(self, key: str, value: str) -> None:
+        return None

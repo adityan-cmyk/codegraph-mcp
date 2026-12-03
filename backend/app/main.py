@@ -37,21 +37,22 @@ async def lifespan(app: FastAPI):
                 f"Refusing to start: {', '.join(missing)} unset while ENVIRONMENT={settings.environment}. "
                 "Set the tokens or ENVIRONMENT=local."
             )
-    import subprocess
-    try:
-        subprocess.run(
-            ["git", "config", "--global", "--add", "safe.directory", settings.codebase_root_path or ""],
-            capture_output=True,
-            check=False,
-            timeout=5,
-        )
-    except Exception:
-        logger.debug("non-fatal error swallowed", exc_info=True)
+    if settings.codebase_root_path:
+        import subprocess
+        try:
+            subprocess.run(
+                ["git", "config", "--global", "--add", "safe.directory", settings.codebase_root_path],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except Exception:
+            logger.debug("non-fatal error swallowed", exc_info=True)
 
     if settings.index_on_startup and settings.codebase_root_path:
         logger.info("Auto-indexing repository on startup: %s", settings.codebase_root_path)
         import asyncio
-        asyncio.get_event_loop().run_in_executor(None, index_rust_repository, None)
+        asyncio.get_running_loop().run_in_executor(None, index_rust_repository, None)
     elif settings.index_replay_on_startup:
         replay_indexes_from_storage()
 
@@ -132,7 +133,13 @@ app.add_middleware(AuthMiddleware)
 
 @app.middleware("http")
 async def metrics_latency_middleware(request: Request, call_next):
-    """Record REST API request latency in ms for all /api routes."""
+    """Record REST API request latency in ms for all /api routes.
+
+    Labelled by the matched route TEMPLATE (/api/index/graph/{symbol_id}),
+    never the raw path — raw paths (symbol ids, scanner junk, 401'd probes)
+    are unbounded Prometheus label cardinality. Routing has run by the time
+    call_next returns, so scope["route"] is set; anything unrouted (404s,
+    requests rejected by outer middleware) is "unmatched"."""
     if request.url.path.startswith("/api/"):
         import time as _t
 
@@ -142,8 +149,9 @@ async def metrics_latency_middleware(request: Request, call_next):
         try:
             return await call_next(request)
         finally:
+            route = request.scope.get("route")
             API_REQUEST_LATENCY_MS.labels(
-                method=request.method, path=request.url.path
+                method=request.method, path=getattr(route, "path", None) or "unmatched"
             ).observe((_t.monotonic() - start) * 1000)
     return await call_next(request)
 
@@ -181,7 +189,7 @@ def decision_model_health() -> dict[str, object]:
     """Self-reported decision-model health: ollama reachability, model presence,
     and the configured endpoint. Lets agents and monitors detect make_decision
     regressions without burning a ~30s inference."""
-    import requests as _requests
+    import httpx
 
     from app.core.config import settings
 
@@ -189,7 +197,7 @@ def decision_model_health() -> dict[str, object]:
         return {"available": False, "reason": "SYSTEMONE_URL not configured"}
     base = settings.systemone_url.rsplit("/", 2)[0]  # strip /v1/systemone
     try:
-        r = _requests.get(f"{base}/api/tags", timeout=5)
+        r = httpx.get(f"{base}/api/tags", timeout=5)
         r.raise_for_status()
         models = [m.get("name", "") for m in r.json().get("models", [])]
         want = settings.systemone_model

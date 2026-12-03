@@ -48,15 +48,37 @@ class Neo4jGraphIndex:
                 gen=self._gen,
             )
 
-    def cleanup_other_gens(self) -> None:
-        """Delete every generation EXCEPT this backend's own. Called on the
-        new graph after a swap — previous gens are also leaked by container
-        restarts mid-build (deploy kills the active backend before its
-        cleanup), so cleaning only the retired gen left stale nodes behind
-        (gens 2/3/5 lingered with 22k nodes)."""
+    def list_gens(self) -> list[int]:
+        """Every generation that currently has Symbol nodes."""
+        with self._get_driver().session() as session:
+            result = session.run("MATCH (n:Symbol) RETURN DISTINCT n.gen AS gen")
+            return sorted(row["gen"] for row in result if row["gen"] is not None)
+
+    def cleanup_gens(self, gens: list[int]) -> None:
+        """Delete exactly the listed generations — never this backend's own.
+
+        The caller snapshots the gen list at swap time (under the rebuild
+        mutex). The old `n.gen <> current` form ran after the mutex was
+        released and could delete the NEXT build's in-flight nodes. Leaked
+        gens from restarts mid-build are still collected: they exist at the
+        next swap and land in that build's list."""
+        doomed = sorted({int(g) for g in gens if g is not None and int(g) != self._gen})
+        if not doomed:
+            return
+        with self._get_driver().session() as session:
+            for gen in doomed:
+                session.run(
+                    "MATCH (n:Symbol {gen: $gen}) DETACH DELETE n",
+                    gen=gen,
+                )
+
+    def set_active_gen(self) -> None:
+        """Persist this backend's gen as the serving generation. Startup binds
+        to this marker — max(gen) picked up half-built gens after a restart
+        mid-build. IndexMeta is not a :Symbol, so gen cleanup never hits it."""
         with self._get_driver().session() as session:
             session.run(
-                "MATCH (n:Symbol) WHERE n.gen <> $gen DETACH DELETE n",
+                "MERGE (m:IndexMeta {key: 'graph'}) SET m.active_gen = $gen, m.updated_at = timestamp()",
                 gen=self._gen,
             )
 
@@ -82,10 +104,20 @@ class Neo4jGraphIndex:
             return {row["id"] for row in result}
 
     def upsert_symbol(self, symbol_id: str, calls: list[str] | None = None, uses: list[str] | None = None, uses_with_modes: list[tuple[str, list[str]]] | None = None, metadata: dict | None = None, edge_source: str = "regex") -> None:
+        # One transaction per symbol with UNWIND-batched edges — the full
+        # build used to issue 2 round trips per edge (~10^5 auto-commit
+        # queries). Same semantics: MERGE the node, drop its outgoing
+        # CALLS/USES, MERGE targets (bare scaffolding if unknown) and edges.
+        if uses_with_modes:
+            use_rows = [{"target": target, "modes": list(modes)} for target, modes in uses_with_modes]
+        else:
+            use_rows = [{"target": target, "modes": None} for target in uses or []]
+        call_targets = list(calls or [])
         gen = self._gen
-        with self._get_driver().session() as session:
+
+        def _write(tx) -> None:
             if metadata:
-                session.run(
+                tx.run(
                     """
                     MERGE (s:Symbol {id: $symbol_id, gen: $gen})
                     SET s.gen = $gen,
@@ -108,7 +140,7 @@ class Neo4jGraphIndex:
                     visibility=metadata.get("visibility", "private"),
                 )
             else:
-                session.run(
+                tx.run(
                     """
                     MERGE (s:Symbol {id: $symbol_id, gen: $gen})
                     SET s.gen = $gen
@@ -117,7 +149,7 @@ class Neo4jGraphIndex:
                     gen=gen,
                 )
 
-            session.run(
+            tx.run(
                 """
                 MATCH (s:Symbol {id: $symbol_id, gen: $gen})
                 OPTIONAL MATCH (s)-[r:CALLS|USES]->()
@@ -127,73 +159,40 @@ class Neo4jGraphIndex:
                 gen=gen,
             )
 
-            for target in calls or []:
-                session.run(
-                    """
-                    MERGE (target:Symbol {id: $target_id, gen: $gen})
-                    SET target.gen = $gen
-                    """,
-                    target_id=target,
-                    gen=gen,
-                )
-                session.run(
+            if call_targets:
+                tx.run(
                     """
                     MATCH (s:Symbol {id: $symbol_id, gen: $gen})
-                    MATCH (t:Symbol {id: $target_id, gen: $gen})
+                    UNWIND $targets AS target_id
+                    MERGE (t:Symbol {id: target_id, gen: $gen})
                     MERGE (s)-[r:CALLS]->(t)
                     SET r.source = $edge_source
                     """,
                     symbol_id=symbol_id,
-                    target_id=target,
                     gen=gen,
+                    targets=call_targets,
                     edge_source=edge_source,
                 )
 
-            if uses_with_modes:
-                for target, modes in uses_with_modes:
-                    session.run(
-                        """
-                        MERGE (target:Symbol {id: $target_id, gen: $gen})
-                        SET target.gen = $gen
-                        """,
-                        target_id=target,
-                        gen=gen,
-                    )
-                    session.run(
-                        """
-                        MATCH (s:Symbol {id: $symbol_id, gen: $gen})
-                        MATCH (t:Symbol {id: $target_id, gen: $gen})
-                        MERGE (s)-[r:USES]->(t)
-                        SET r.usage_modes = $modes, r.source = $edge_source
-                        """,
-                        symbol_id=symbol_id,
-                        target_id=target,
-                        gen=gen,
-                        modes=modes,
-                        edge_source=edge_source,
-                    )
-            else:
-                for target in uses or []:
-                    session.run(
-                        """
-                        MERGE (target:Symbol {id: $target_id, gen: $gen})
-                        SET target.gen = $gen
-                        """,
-                        target_id=target,
-                        gen=gen,
-                    )
-                    session.run(
-                        """
-                        MATCH (s:Symbol {id: $symbol_id, gen: $gen})
-                        MATCH (t:Symbol {id: $target_id, gen: $gen})
-                        MERGE (s)-[r:USES]->(t)
-                        SET r.source = $edge_source
-                        """,
-                        symbol_id=symbol_id,
-                        target_id=target,
-                        gen=gen,
-                        edge_source=edge_source,
-                    )
+            if use_rows:
+                # modes is null for the legacy plain `uses` form — the edge
+                # is fresh (deleted above), so usage_modes stays unset there.
+                tx.run(
+                    """
+                    MATCH (s:Symbol {id: $symbol_id, gen: $gen})
+                    UNWIND $rows AS row
+                    MERGE (t:Symbol {id: row.target, gen: $gen})
+                    MERGE (s)-[r:USES]->(t)
+                    SET r.source = $edge_source, r.usage_modes = row.modes
+                    """,
+                    symbol_id=symbol_id,
+                    gen=gen,
+                    rows=use_rows,
+                    edge_source=edge_source,
+                )
+
+        with self._get_driver().session() as session:
+            session.execute_write(_write)
 
     def get_neighbors(self, symbol_id: str, depth: int = 1) -> GraphNeighborhood:
         # depth is interpolated into Cypher — clamp here, not just at the
@@ -231,11 +230,14 @@ class Neo4jGraphIndex:
                 f"""
                 MATCH (s:Symbol {{id: $symbol_id, gen: $gen}})<-[r:USES*1..{depth}]-(user:Symbol)
                 WHERE user.gen = $gen
-                RETURN user.id AS id, r[0].usage_modes AS modes
+                RETURN user.id AS id, head(collect(r[0].usage_modes)) AS modes
                 """,
                 symbol_id=symbol_id,
                 gen=gen,
             )
+            # Grouped by id (one row per user, like DISTINCT on the CALLS
+            # queries) — multi-hop USES paths returned the same symbol once
+            # per path.
             used_by_records = list(used_by_result)
             used_by = [record["id"] for record in used_by_records]
             _fallback_modes = ["reference"]
@@ -245,7 +247,7 @@ class Neo4jGraphIndex:
                 f"""
                 MATCH (s:Symbol {{id: $symbol_id, gen: $gen}})-[r:USES*1..{depth}]->(used:Symbol)
                 WHERE used.gen = $gen
-                RETURN used.id AS id, r[0].usage_modes AS modes
+                RETURN used.id AS id, head(collect(r[0].usage_modes)) AS modes
                 """,
                 symbol_id=symbol_id,
                 gen=gen,
@@ -482,5 +484,9 @@ class Neo4jGraphIndex:
             return {record["neighbor"]: record["source"] for record in result}
 
     def close(self) -> None:
-        if self._driver is not None:
-            self._driver.close()
+        # Drop the reference so a later call (e.g. after a rollback restores
+        # this backend) lazily opens a fresh driver instead of using a
+        # closed one.
+        driver, self._driver = self._driver, None
+        if driver is not None:
+            driver.close()

@@ -34,6 +34,11 @@ class TokenBucket:
             self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_sec)
             self.updated = now
 
+    def _retry_after(self, n: int) -> float:
+        deficit = n - self.tokens
+        retry_after = math.ceil(deficit / self.refill_per_sec) if self.refill_per_sec > 0 else 60.0
+        return max(1.0, float(retry_after))
+
     def take(self, n: int = 1) -> tuple[bool, float]:
         """Try to consume n tokens. Returns (allowed, retry_after_seconds)."""
         with self.lock:
@@ -41,9 +46,15 @@ class TokenBucket:
             if self.tokens >= n:
                 self.tokens -= n
                 return True, 0.0
-            deficit = n - self.tokens
-            retry_after = math.ceil(deficit / self.refill_per_sec) if self.refill_per_sec > 0 else 60.0
-            return False, max(1.0, float(retry_after))
+            return False, self._retry_after(n)
+
+    def peek(self, n: int = 1) -> tuple[bool, float]:
+        """Would take(n) succeed? Same return shape, consumes nothing."""
+        with self.lock:
+            self._refill()
+            if self.tokens >= n:
+                return True, 0.0
+            return False, self._retry_after(n)
 
     def peek_remaining(self) -> int:
         with self.lock:
@@ -72,6 +83,18 @@ def take_tokens(key: str, capacity: float, refill_per_sec: float, n: int = 1) ->
             bucket = TokenBucket(capacity, refill_per_sec)
             _REGISTRY[key] = bucket
     return bucket.take(n)
+
+
+def peek_tokens(key: str, n: int = 1) -> tuple[bool, float]:
+    """Check the named bucket without consuming — an absent bucket is full.
+
+    For failure-only budgets (login brute-force): refuse while empty, but
+    only spend a token when the attempt actually fails."""
+    with _REGISTRY_LOCK:
+        bucket = _REGISTRY.get(key)
+    if bucket is None:
+        return True, 0.0
+    return bucket.peek(n)
 
 
 def bucket_snapshot(key: str) -> dict | None:

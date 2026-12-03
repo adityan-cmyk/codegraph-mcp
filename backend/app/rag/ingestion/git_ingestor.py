@@ -1,6 +1,7 @@
 """Incremental git ingestor — detects new commits and reindexes only changed files + their dependents."""
 
 import logging
+import re
 import subprocess
 
 from app.rag.indexing_service import incremental_update_symbols, resolve_repository_path
@@ -8,6 +9,17 @@ from app.rag.retrieval.graph import graph_index
 from app.core.index_store import index_metadata_store
 
 logger = logging.getLogger(__name__)
+
+# Commit refs reaching git argv come from the snapshot DB and rev-parse —
+# only full/abbreviated hex shas are accepted, so a corrupted or hostile
+# value can never be read as an option or a revision expression.
+_COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _validate_commit(ref: str) -> str:
+    if not _COMMIT_SHA.match(ref or ""):
+        raise ValueError(f"invalid commit ref: {ref!r}")
+    return ref
 
 
 def get_current_head(repository_path: str | None = None) -> str:
@@ -30,12 +42,52 @@ def get_last_indexed_commit() -> str:
     return snapshot.last_indexed_commit if snapshot else ""
 
 
-def get_changed_files(from_commit: str, repository_path: str | None = None) -> list[str]:
+def parse_name_status(output: str) -> tuple[list[str], list[str]]:
+    """Parse `git diff --name-status -z` output into (changed, deleted) .rs paths.
+
+    A rename (R) or copy (C) record carries old and new paths: the new path
+    is changed, and for R the OLD path is deleted. `--name-only` listed only
+    the new path, so a renamed file's symbols lingered under the old path.
+    """
+    changed: list[str] = []
+    deleted: list[str] = []
+    fields = output.split("\0")
+    i = 0
+    while i < len(fields):
+        status = fields[i].strip()
+        i += 1
+        if not status:
+            continue
+        kind = status[0]
+        if kind in ("R", "C"):
+            old_path = fields[i] if i < len(fields) else ""
+            new_path = fields[i + 1] if i + 1 < len(fields) else ""
+            i += 2
+            if kind == "R" and old_path.endswith(".rs"):
+                deleted.append(old_path)
+            if new_path.endswith(".rs"):
+                changed.append(new_path)
+            continue
+        path = fields[i] if i < len(fields) else ""
+        i += 1
+        if not path.endswith(".rs"):
+            continue
+        if kind == "D":
+            deleted.append(path)
+        else:
+            changed.append(path)
+    return sorted(set(changed)), sorted(set(deleted))
+
+
+def get_changed_and_deleted_files(from_commit: str, repository_path: str | None = None) -> tuple[list[str], list[str]]:
+    """(changed, deleted) .rs files between from_commit and HEAD, renames
+    split into delete-old + change-new."""
     repo_path = resolve_repository_path(repository_path)
     if not from_commit:
-        return []
+        return [], []
+    _validate_commit(from_commit)
     result = subprocess.run(
-        ["git", "diff", "--name-only", f"{from_commit}..HEAD"],
+        ["git", "diff", "--name-status", "-z", "-M", f"{from_commit}..HEAD", "--"],
         cwd=repo_path,
         capture_output=True,
         text=True,
@@ -44,25 +96,15 @@ def get_changed_files(from_commit: str, repository_path: str | None = None) -> l
     )
     if result.returncode != 0:
         raise RuntimeError(f"git diff failed: {result.stderr.strip()}")
-    changed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    return [f for f in changed if f.endswith(".rs")]
+    return parse_name_status(result.stdout)
+
+
+def get_changed_files(from_commit: str, repository_path: str | None = None) -> list[str]:
+    return get_changed_and_deleted_files(from_commit, repository_path)[0]
 
 
 def get_deleted_files(from_commit: str, repository_path: str | None = None) -> list[str]:
-    repo_path = resolve_repository_path(repository_path)
-    if not from_commit:
-        return []
-    result = subprocess.run(
-        ["git", "diff", "--diff-filter=D", "--name-only", f"{from_commit}..HEAD"],
-        cwd=repo_path,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        return []
-    return [line.strip() for line in result.stdout.splitlines() if line.strip() and line.strip().endswith(".rs")]
+    return get_changed_and_deleted_files(from_commit, repository_path)[1]
 
 
 def _expand_with_dependents(changed_files: list[str]) -> list[str]:
@@ -133,8 +175,12 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         notify_sync_up_to_date(head_commit)
         return {"status": "up_to_date", "last_commit": last_commit, "head_commit": head_commit}
 
-    directly_changed = get_changed_files(last_commit, repository_path)
-    deleted = get_deleted_files(last_commit, repository_path)
+    try:
+        _validate_commit(last_commit)
+        _validate_commit(head_commit)
+        directly_changed, deleted = get_changed_and_deleted_files(last_commit, repository_path)
+    except (ValueError, RuntimeError) as exc:
+        return {"status": "error", "error": str(exc)}
 
     if not directly_changed and not deleted:
         _update_last_commit(head_commit)
@@ -142,7 +188,11 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         notify_sync_up_to_date(head_commit)
         return {"status": "up_to_date", "last_commit": last_commit, "head_commit": head_commit}
 
-    changed = _expand_with_dependents(directly_changed)
+    # Deleted paths (incl. the old side of renames) go through the same
+    # incremental pass — it treats a missing file as deleted and drops its
+    # symbols from snapshot, graph, Weaviate and observations. Their callers
+    # are dependents too.
+    changed = sorted(set(_expand_with_dependents(directly_changed + deleted)) | set(deleted))
 
     logger.info(
         "Incremental ingest: %d directly changed + dependents = %d total, %d deleted (from %s to %s)",
@@ -158,7 +208,7 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         try:
             repo_path = resolve_repository_path(repository_path)
             out = _sp.run(
-                ["git", "log", "--oneline", f"{last_commit}..{head_commit}"],
+                ["git", "log", "--oneline", f"{last_commit}..{head_commit}", "--"],
                 cwd=repo_path, capture_output=True, text=True, timeout=30, check=False,
             )
             return [l.strip() for l in out.stdout.splitlines() if l.strip()][:30]
@@ -222,9 +272,6 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
         notify_build_failed("incremental", str(exc), trigger="nightly_sync")
         raise
 
-    for deleted_file in deleted:
-        _remove_file_chunks(deleted_file)
-
     _update_last_commit(head_commit)
 
     # git data changed — cached churn-dependent answers are stale now
@@ -247,27 +294,8 @@ def ingest_incremental(repository_path: str | None = None) -> dict[str, object]:
 
 
 def _update_last_commit(commit: str) -> None:
-    snapshot = index_metadata_store.load_snapshot()
-    if snapshot is None:
-        return
-    updated = snapshot.model_copy(update={"last_indexed_commit": commit})
-    index_metadata_store.replace_snapshot(updated)
-
-
-def _remove_file_chunks(file_path: str) -> None:
-    snapshot = index_metadata_store.load_snapshot()
-    if snapshot is None:
-        return
-    updated_chunks = [c for c in snapshot.chunks if c.file_path != file_path]
-    updated_edges = [e for e in snapshot.graph_edges if not e.source_symbol_id.startswith(file_path)]
-    if len(updated_chunks) == len(snapshot.chunks):
-        return
-    updated = snapshot.model_copy(update={
-        "chunks": updated_chunks,
-        "graph_edges": updated_edges,
-        "files_indexed": max(0, snapshot.files_indexed - 1),
-    })
-    index_metadata_store.replace_snapshot(updated)
+    # Targeted pointer update — this used to rewrite the entire snapshot.
+    index_metadata_store.update_last_indexed_commit(commit)
 
 
 _HISTORY_CACHE: dict[str, tuple[float, list[dict[str, object]]]] = {}

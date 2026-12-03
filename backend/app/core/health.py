@@ -19,7 +19,7 @@ def check_postgres() -> BackendHealthResult:
         import psycopg
         from psycopg.rows import dict_row
 
-        with psycopg.connect(settings.postgres_dsn, row_factory=dict_row) as conn:
+        with psycopg.connect(settings.postgres_dsn, row_factory=dict_row, connect_timeout=3) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 AS ok")
                 row = cur.fetchone()

@@ -8,14 +8,20 @@
 #   head:     defaults to HEAD
 #
 # Only rust semver — workspace crates with public APIs are checked.
+#
+# cargo-semver-checks is built with `cargo install --locked` from crates.io
+# (source checksums verified against the registry index) — no prebuilt binary
+# is downloaded. Pin it with SEMVER_CHECKS_VERSION=x.y.z; it must support the
+# rustdoc JSON format of the stable toolchain used below. The semver-cache
+# volume keeps the build between runs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-if [[ -f "$PROJECT_ROOT/.env" ]]; then
-  set -a; source "$PROJECT_ROOT/.env"; set +a
-fi
+. "$SCRIPT_DIR/common.sh"
+: "${CODEBASE_REPO_PATH:=$(env_get CODEBASE_REPO_PATH "$PROJECT_ROOT/.env")}"
+SEMVER_CHECKS_VERSION="${SEMVER_CHECKS_VERSION:-}"
 
 REPO_HOST_PATH="${CODEBASE_REPO_PATH:?set CODEBASE_REPO_PATH in .env}"
 BASELINE="${1:-HEAD~30}"
@@ -26,6 +32,11 @@ echo "semver-checks: baseline=$BASELINE head=$HEAD_REV"
 docker run --rm \
   -v "$REPO_HOST_PATH:/source:ro" \
   -v "$PROJECT_ROOT/logs:/out" \
+  -v semver_cache:/cache \
+  -e CARGO_INSTALL_ROOT=/cache/install \
+  -e BASELINE="$BASELINE" \
+  -e HEAD_REV="$HEAD_REV" \
+  -e SEMVER_CHECKS_VERSION="$SEMVER_CHECKS_VERSION" \
   -w /work \
   rust:1-bookworm \
   bash -euo pipefail -c '
@@ -45,22 +56,15 @@ docker run --rm \
     # need newer (aws-types requires 1.94.1+) — env override wins
     export RUSTUP_TOOLCHAIN=stable
 
-    # cargo-semver-checks via cargo-binstall is faster than a source install
-    for attempt in 1 2 3 4 5; do
-      if curl -fsSL -o /tmp/binstall.tgz \
-        https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz; then
-        break
-      fi
-      echo "binstall download failed (attempt $attempt/5)" >&2; sleep 20
+    # checksum-verified source build (see header); cached in /cache/install/bin
+    export PATH="/cache/install/bin:$PATH"
+    for attempt in 1 2 3; do
+      if cargo install --locked cargo-semver-checks ${SEMVER_CHECKS_VERSION:+--version "$SEMVER_CHECKS_VERSION"}; then break; fi
+      echo "cargo-semver-checks install failed (attempt $attempt/3)" >&2; sleep 20
     done
-    tar -xzf /tmp/binstall.tgz -C /usr/local/bin --strip-components=0 cargo-binstall/cargo-binstall 2>/dev/null \
-      || tar -xzf /tmp/binstall.tgz -C /usr/local/bin
-    find /usr/local/bin -name 'cargo-binstall*' -exec mv {} /usr/local/bin/cargo-binstall \; 2>/dev/null || true
-    chmod +x /usr/local/bin/cargo-binstall
-    cargo binstall --no-confirm cargo-semver-checks
 
-    BASELINE="'"${BASELINE}"'"
-    HEAD_REV="'"${HEAD_REV}"'"
-    cargo semver-checks check-release --baseline "rev:$BASELINE" 2>&1 | tee /out/semver-report.txt
+    BASELINE_SHA="$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")"
+    git checkout --quiet --detach "$(git rev-parse --verify --end-of-options "$HEAD_REV^{commit}")"
+    cargo semver-checks check-release --baseline-rev "$BASELINE_SHA" 2>&1 | tee /out/semver-report.txt
     echo "report saved to logs/semver-report.txt"
   '

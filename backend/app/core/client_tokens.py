@@ -206,6 +206,10 @@ class PostgresClientTokenRepository:
 
 
 _memory_repo: InMemoryClientTokenRepository | None = None
+# One Postgres repo per DSN: its _schema_ready flag must outlive the call,
+# otherwise CREATE TABLE IF NOT EXISTS runs on every authenticated request.
+_pg_repos: dict[str, PostgresClientTokenRepository] = {}
+_pg_repos_lock = threading.Lock()
 
 
 def get_client_token_repository():
@@ -213,7 +217,12 @@ def get_client_token_repository():
     from app.core.config import settings
 
     if settings.client_tokens_backend == "postgres":
-        return PostgresClientTokenRepository(settings.postgres_dsn)
+        dsn = settings.postgres_dsn
+        with _pg_repos_lock:
+            repo = _pg_repos.get(dsn)
+            if repo is None:
+                repo = _pg_repos[dsn] = PostgresClientTokenRepository(dsn)
+        return repo
     if _memory_repo is None:
         _memory_repo = InMemoryClientTokenRepository()
     return _memory_repo

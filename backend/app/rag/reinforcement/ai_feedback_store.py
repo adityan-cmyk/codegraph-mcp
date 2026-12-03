@@ -29,6 +29,26 @@ _DSN = settings.postgres_dsn
 _schema_lock = threading.Lock()
 _schema_ready = False
 
+# One evaluation pass at a time per process — the agent tick and the
+# /api/feedback/evaluate endpoint share this. Across processes, rows are
+# claimed atomically (pending -> evaluating, SKIP LOCKED), so two passes
+# never judge the same entry.
+EVALUATION_LOCK = threading.Lock()
+
+# Cited symbols beyond this are ignored at submission — an unbounded list
+# inflates the gate prompt and the per-symbol signal fan-out.
+MAX_RESULTS_USED = 20
+
+# When the decision model is configured but unavailable, entries stay
+# pending (retried each tick) instead of falling through to the gameable
+# heuristic gate. Past this age they are rejected so the queue can't grow
+# forever during a long outage.
+PENDING_MAX_AGE_DAYS = 7
+
+# A claimed ('evaluating') row whose pass crashed is released back to
+# pending after this long.
+CLAIM_TIMEOUT_MINUTES = 30
+
 
 def _connect():
     return psycopg.connect(_DSN, row_factory=dict_row)
@@ -78,6 +98,9 @@ def _ensure_schema():
                     "ALTER TABLE ai_feedback ADD COLUMN IF NOT EXISTS feedback_type TEXT"
                 )
                 cur.execute(
+                    "ALTER TABLE ai_feedback ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ"
+                )
+                cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS feedback_issues (
                         id          SERIAL PRIMARY KEY,
@@ -103,26 +126,30 @@ def _ensure_schema():
         logger.info("AI feedback schema ready")
 
 
-def _validate_results_used(results_used: list[dict]) -> list[str]:
+def _validate_results_used(results_used: list[dict]) -> tuple[list[str], list[str]]:
     """Deterministic validation — cited symbols must exist in the index.
-    Hallucinated symbol ids in feedback poison the reinforcement loop;
-    returns the list of fabricated ids (empty = all valid)."""
+    Hallucinated symbol ids in feedback poison the reinforcement loop.
+
+    Returns (fabricated, unverified): fabricated = the index says they don't
+    exist; unverified = the index check itself failed. Unverified ids are
+    NOT treated as existing — the caller drops them so they can never turn
+    into weight signals."""
     fabricated: list[str] = []
+    unverified: list[str] = []
     for item in results_used or []:
-        sid = (item or {}).get("symbol_id")
+        sid = (item or {}).get("symbol_id") if isinstance(item, dict) else None
         if not sid:
             continue
-        fabricated_exists = True
         try:
             from app.rag.retrieval.graph import graph_index
-            fabricated_exists = graph_index.has_symbol(sid)
+            exists = graph_index.has_symbol(sid)
         except Exception:
-            # index unavailable — let the gate judge, don't hard-fail
             logger.debug("symbol existence check failed for %s", sid, exc_info=True)
-            fabricated_exists = True
-        if not fabricated_exists:
+            unverified.append(sid)
+            continue
+        if not exists:
             fabricated.append(sid)
-    return fabricated
+    return fabricated, unverified
 
 
 def submit_feedback(
@@ -140,7 +167,18 @@ def submit_feedback(
     tool_wins: [{tool, finding, symbol_id?}] — attribute each finding to the
     tool that produced it so per-tool value can be measured across reviews.
     """
-    fabricated = _validate_results_used(results_used)
+    results_used = list(results_used or [])[:MAX_RESULTS_USED]
+    fabricated, unverified = _validate_results_used(results_used)
+    if unverified:
+        logger.warning(
+            "Dropping %d results_used entries whose symbols could not be verified (index unavailable)",
+            len(unverified),
+        )
+        dropped = set(unverified)
+        results_used = [
+            r for r in results_used
+            if not (isinstance(r, dict) and r.get("symbol_id") in dropped)
+        ]
     if fabricated:
         return {
             "status": "rejected",
@@ -279,124 +317,231 @@ def _evaluate_quality(feedback_row: dict) -> tuple[float, str | None]:
     return score, rejection_reason
 
 
-def evaluate_pending_feedback(limit: int = 50) -> dict[str, int]:
-    """Run quality gating on pending AI feedback. Returns counts.
+def _claim_pending(limit: int) -> list[dict]:
+    """Atomically claim up to `limit` pending rows (pending -> evaluating).
 
-    Gate order: local decision model (Ollama systemone, ~30s per entry —
-    capped at 5 entries per call so one call stays under ~3 min) with the
-    heuristic gate as fallback when the decision model is unavailable.
-    """
-    _ensure_schema()
-    accepted = 0
-    rejected = 0
-
-    from app.core import systemone
-
-    use_decision_model = bool(settings.systemone_url)
-    effective_limit = min(limit, 5) if use_decision_model else limit
-
+    Short transaction: expire over-age pending rows, release stale claims,
+    claim with FOR UPDATE SKIP LOCKED, commit. No transaction stays open
+    while the model runs (~30s per entry)."""
     with _connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT * FROM ai_feedback WHERE status = 'pending'
-                ORDER BY created_at ASC LIMIT %s
+                UPDATE ai_feedback
+                SET status = 'pending', claimed_at = NULL
+                WHERE status = 'evaluating'
+                  AND claimed_at < NOW() - make_interval(mins => %s)
                 """,
-                (effective_limit,),
+                (CLAIM_TIMEOUT_MINUTES,),
+            )
+            cur.execute(
+                """
+                UPDATE ai_feedback
+                SET status = 'rejected', evaluated_at = NOW(),
+                    rejection_reason = %s
+                WHERE status = 'pending'
+                  AND created_at < NOW() - make_interval(days => %s)
+                """,
+                (
+                    f"quality gate unavailable for more than {PENDING_MAX_AGE_DAYS} days — expired unevaluated",
+                    PENDING_MAX_AGE_DAYS,
+                ),
+            )
+            if cur.rowcount:
+                logger.warning("Expired %d pending feedback entries past max age", cur.rowcount)
+            cur.execute(
+                """
+                UPDATE ai_feedback
+                SET status = 'evaluating', claimed_at = NOW()
+                WHERE id IN (
+                    SELECT id FROM ai_feedback
+                    WHERE status = 'pending'
+                    ORDER BY created_at ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING *
+                """,
+                (limit,),
             )
             rows = cur.fetchall()
+        conn.commit()
+    rows.sort(key=lambda r: r["created_at"])
+    return rows
 
-            for row in rows:
-                import time as _t
 
-                from app.core.prom_metrics import GATE_LATENCY_MS, GATE_VERDICTS
-
-                # Interactive decisions outrank the gate: if an agent-facing
-                # make_decision is waiting on the model, defer remaining
-                # entries to the next cycle instead of queueing another
-                # ~30s inference in front of a reviewer.
-                if use_decision_model and systemone.interactive_waiters() > 0:
-                    logger.info(
-                        "Gate deferring %d remaining entries — interactive decision waiting on the model",
-                        len(rows),
-                    )
-                    break
-
-                try:
-                    _gate_start = _t.monotonic()
-                    judged = systemone.judge_feedback(row) if use_decision_model else None
-                    if judged is not None:
-                        GATE_LATENCY_MS.observe((_t.monotonic() - _gate_start) * 1000)
-                        score, reason = systemone.gate_feedback(judged)
-                        GATE_VERDICTS.labels(verdict="decision_model").inc()
-                    else:
-                        score, reason = _evaluate_quality(row)
-                        GATE_VERDICTS.labels(verdict="heuristic_fallback").inc()
-                except Exception as exc:
-                    # Infrastructure failure (malformed payload, model error)
-                    # is NOT a quality judgment — fall back to the heuristic
-                    # gate instead of permanently rejecting real feedback.
-                    # (A JSON glitch once rejected the most detailed feedback
-                    # of the week while sycophantic junk sailed through.)
-                    logger.warning(
-                        "Gate crashed on feedback %s (%s: %s) — falling back to heuristic gate",
-                        row.get("feedback_id"), type(exc).__name__, exc,
-                    )
-                    try:
-                        score, reason = _evaluate_quality(row)
-                        GATE_VERDICTS.labels(verdict="heuristic_fallback").inc()
-                    except Exception:
-                        score, reason = 0.0, f"gate error: {type(exc).__name__}: {exc}"
-                if score > 0.5:
-                    # Classify what the feedback is ABOUT before routing:
-                    # only ranking feedback may adjust symbol weights; bug
-                    # reports go to the issues backlog instead.
-                    fb_type = "ranking"
-                    if use_decision_model:
-                        fb_type = systemone.classify_feedback(row)
-                    try:
-                        from app.core.prom_metrics import FEEDBACK_CLASSIFICATIONS
-                        FEEDBACK_CLASSIFICATIONS.labels(type=fb_type).inc()
-                    except Exception:
-                        logger.debug("non-fatal error swallowed", exc_info=True)
-                    cur.execute(
-                        """
-                        UPDATE ai_feedback
-                        SET status = 'accepted', quality_score = %s, evaluated_at = %s,
-                            feedback_type = %s
-                        WHERE id = %s
-                        """,
-                        (score, datetime.now(UTC), fb_type, row["id"]),
-                    )
-                    accepted += 1
-                    if fb_type != "ranking":
-                        summary = " ".join(filter(None, [
-                            (row.get("results_expected") or "")[:400],
-                            (row.get("improvement_suggestions") or "")[:400],
-                        ])) or f"(no detail; rating {row.get('quality_rating')})"
-                        cur.execute(
-                            """
-                            INSERT INTO feedback_issues (feedback_id, issue_type, summary)
-                            VALUES (%s, %s, %s)
-                            """,
-                            (row.get("feedback_id"), fb_type, summary),
-                        )
-                else:
-                    cur.execute(
-                        """
-                        UPDATE ai_feedback
-                        SET status = 'rejected', quality_score = %s,
-                            rejection_reason = %s, evaluated_at = %s
-                        WHERE id = %s
-                        """,
-                        (score, reason, datetime.now(UTC), row["id"]),
-                    )
-                    rejected += 1
+def _release_claims(row_ids: list[int]) -> None:
+    """Return claimed-but-unjudged rows to pending for the next pass."""
+    if not row_ids:
+        return
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ai_feedback SET status = 'pending', claimed_at = NULL
+                WHERE id = ANY(%s) AND status = 'evaluating'
+                """,
+                (row_ids,),
+            )
         conn.commit()
 
+
+def _record_verdict(row: dict, score: float, reason: str | None, fb_type: str | None) -> None:
+    """Persist one gate verdict in its own short transaction.
+    reason None = accepted (as fb_type); otherwise rejected with reason."""
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            if reason is None:
+                cur.execute(
+                    """
+                    UPDATE ai_feedback
+                    SET status = 'accepted', quality_score = %s, evaluated_at = %s,
+                        feedback_type = %s, claimed_at = NULL
+                    WHERE id = %s AND status = 'evaluating'
+                    """,
+                    (score, datetime.now(UTC), fb_type, row["id"]),
+                )
+                if fb_type != "ranking":
+                    summary = " ".join(filter(None, [
+                        (row.get("results_expected") or "")[:400],
+                        (row.get("improvement_suggestions") or "")[:400],
+                    ])) or f"(no detail; rating {row.get('quality_rating')})"
+                    cur.execute(
+                        """
+                        INSERT INTO feedback_issues (feedback_id, issue_type, summary)
+                        VALUES (%s, %s, %s)
+                        """,
+                        (row.get("feedback_id"), fb_type, summary),
+                    )
+            else:
+                cur.execute(
+                    """
+                    UPDATE ai_feedback
+                    SET status = 'rejected', quality_score = %s,
+                        rejection_reason = %s, evaluated_at = %s, claimed_at = NULL
+                    WHERE id = %s AND status = 'evaluating'
+                    """,
+                    (score, reason, datetime.now(UTC), row["id"]),
+                )
+        conn.commit()
+
+
+def evaluate_pending_feedback(limit: int = 50) -> dict[str, int]:
+    """Run quality gating on pending AI feedback. Returns counts.
+
+    Gate: local decision model (Ollama systemone, ~30s per entry — capped at
+    5 entries per call so one call stays under ~3 min). When the model is
+    configured but unavailable (down, busy, crashed), entries stay pending
+    and are retried next tick — the heuristic gate is form-only and accepts
+    gamed payloads, so it is NOT a fallback. Entries pending longer than
+    PENDING_MAX_AGE_DAYS are rejected. The heuristic gate is used only when
+    no decision model is configured at all (explicit operator choice).
+
+    Concurrency: EVALUATION_LOCK serializes passes in-process; rows are
+    claimed atomically so other processes skip them. Returns busy=True when
+    another pass holds the lock.
+    """
+    if not EVALUATION_LOCK.acquire(blocking=False):
+        return {"accepted": 0, "rejected": 0, "evaluated": 0, "deferred": 0, "busy": True}
+    try:
+        return _evaluate_pending_locked(limit)
+    finally:
+        EVALUATION_LOCK.release()
+
+
+def _evaluate_pending_locked(limit: int) -> dict[str, int]:
+    _ensure_schema()
+    accepted = 0
+    rejected = 0
+
+    import time as _t
+
+    from app.core import systemone
+    from app.core.prom_metrics import GATE_LATENCY_MS, GATE_VERDICTS
+
+    use_decision_model = bool(settings.systemone_url)
+    effective_limit = min(limit, 5) if use_decision_model else limit
+
+    rows = _claim_pending(effective_limit)
+    unjudged = [r["id"] for r in rows]
+    try:
+        for row in rows:
+            # Interactive decisions outrank the gate: if an agent-facing
+            # make_decision is waiting on the model, defer remaining
+            # entries to the next cycle instead of queueing another
+            # ~30s inference in front of a reviewer.
+            if use_decision_model and systemone.interactive_waiters() > 0:
+                logger.info(
+                    "Gate deferring %d remaining entries — interactive decision waiting on the model",
+                    len(unjudged),
+                )
+                break
+
+            fb_type: str | None = "ranking"
+            try:
+                if use_decision_model:
+                    _gate_start = _t.monotonic()
+                    judged = systemone.judge_feedback(row)
+                    if judged is None:
+                        # Model unavailable — leave pending, retry next tick.
+                        GATE_VERDICTS.labels(verdict="deferred_unavailable").inc()
+                        logger.info(
+                            "Decision model unavailable — leaving feedback %s pending",
+                            row.get("feedback_id"),
+                        )
+                        break
+                    GATE_LATENCY_MS.observe((_t.monotonic() - _gate_start) * 1000)
+                    score, reason = systemone.gate_feedback(judged)
+                    GATE_VERDICTS.labels(verdict="decision_model").inc()
+                else:
+                    score, reason = _evaluate_quality(row)
+                    GATE_VERDICTS.labels(verdict="heuristic").inc()
+            except Exception as exc:
+                # Infrastructure failure is NOT a quality judgment — leave
+                # the entry pending rather than accept or reject it.
+                logger.warning(
+                    "Gate crashed on feedback %s (%s: %s) — leaving pending",
+                    row.get("feedback_id"), type(exc).__name__, exc,
+                )
+                break
+
+            if score > 0.5:
+                # Classify what the feedback is ABOUT before routing:
+                # only ranking feedback may adjust symbol weights; bug
+                # reports go to the issues backlog instead.
+                if use_decision_model:
+                    fb_type = systemone.classify_feedback(row)
+                    if fb_type is None:
+                        logger.info(
+                            "Classification unavailable — leaving feedback %s pending",
+                            row.get("feedback_id"),
+                        )
+                        break
+                try:
+                    from app.core.prom_metrics import FEEDBACK_CLASSIFICATIONS
+                    FEEDBACK_CLASSIFICATIONS.labels(type=fb_type).inc()
+                except Exception:
+                    logger.debug("non-fatal error swallowed", exc_info=True)
+                _record_verdict(row, score, None, fb_type)
+                accepted += 1
+            else:
+                _record_verdict(row, score, reason or f"score {score:.2f} <= 0.5", None)
+                rejected += 1
+            unjudged.remove(row["id"])
+    finally:
+        _release_claims(unjudged)
+
     gate = "decision-model" if use_decision_model else "heuristic"
-    logger.info("Feedback evaluation (%s gate): %d accepted, %d rejected (of %d pending)", gate, accepted, rejected, len(rows))
-    return {"accepted": accepted, "rejected": rejected, "evaluated": len(rows)}
+    logger.info(
+        "Feedback evaluation (%s gate): %d accepted, %d rejected, %d deferred (of %d claimed)",
+        gate, accepted, rejected, len(unjudged), len(rows),
+    )
+    return {
+        "accepted": accepted,
+        "rejected": rejected,
+        "evaluated": accepted + rejected,
+        "deferred": len(unjudged),
+    }
 
 
 def get_accepted_feedback(limit: int = 100) -> list[dict]:
@@ -510,6 +655,15 @@ def get_feedback_stats() -> dict[str, object]:
                 """
             )
             top_pending = cur.fetchall()
+            # The real backlog size — top_pending is LIMIT 5, so counting it
+            # capped this at 5 and the >= 10 autobuild could never fire.
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n FROM ai_feedback
+                WHERE status = 'accepted' AND consumed_at IS NULL
+                """
+            )
+            unconsumed = cur.fetchone()["n"]
     return {
         "pending": counts.get("pending", 0),
         "accepted": counts.get("accepted", 0),
@@ -518,7 +672,7 @@ def get_feedback_stats() -> dict[str, object]:
         "total_feedback": sum(counts.values()),
         "avg_quality_score": round(float(avg_row["avg_score"] or 0), 4),
         "avg_quality_rating": round(float(rating_row["avg_rating"] or 0), 2),
-        "unconsumed_accepted": len(top_pending),
+        "unconsumed_accepted": int(unconsumed or 0),
         "top_unconsumed": [
             {
                 "feedback_id": r["feedback_id"],
@@ -564,13 +718,6 @@ def extract_symbol_signals_from_feedback(feedback: list[dict]) -> dict[str, floa
                 weights.setdefault(symbol_id, []).append(weighted_signal - 0.3)
             else:
                 weights.setdefault(symbol_id, []).append(weighted_signal)
-
-        # Also check results_expected — symbols that were expected but not found
-        expected = entry.get("results_expected") or ""
-        if expected and "not found" in expected.lower():
-            # This is a signal that the index is missing something
-            # We can't boost a specific symbol, but we log it
-            pass
 
     return {sid: sum(vals) / len(vals) for sid, vals in weights.items() if vals}
 
@@ -670,3 +817,23 @@ def get_recent_feedback(hours: int = 24, limit: int = 20) -> list[dict]:
                 (str(hours), limit),
             )
             return cur.fetchall()
+
+
+def prune_old_rows(retention_days: int = 180) -> int:
+    """Retention: delete rejected/consumed AI feedback older than the window.
+    Pending/accepted rows are live state and never pruned here."""
+    _ensure_schema()
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM ai_feedback
+                WHERE status IN ('rejected', 'consumed')
+                  AND created_at < NOW() - make_interval(days => %s)
+                """,
+                (retention_days,),
+            )
+            deleted = cur.rowcount
+        conn.commit()
+    logger.info("AI feedback retention prune: %d rows", deleted)
+    return deleted

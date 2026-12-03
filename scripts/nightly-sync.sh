@@ -11,14 +11,18 @@
 
 set -euo pipefail
 
-# Source .env if available (cron doesn't inherit shell env)
+# cron doesn't inherit shell env — read only the keys we need from .env
+# (never `source` it: that executes the file and exports every secret).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-if [[ -f "$PROJECT_ROOT/.env" ]]; then
-    set -a
-    source "$PROJECT_ROOT/.env"
-    set +a
-fi
+. "$SCRIPT_DIR/common.sh"
+ENV_FILE="$PROJECT_ROOT/.env"
+mkdir -p "$PROJECT_ROOT/logs"
+LOG="$PROJECT_ROOT/logs/nightly-sync.log"
+: "${CODEBASE_REPO_PATH:=$(env_get CODEBASE_REPO_PATH)}"
+: "${CODEBASE_GIT_BRANCH:=$(env_get CODEBASE_GIT_BRANCH)}"
+: "${CODEBASE_GIT_REMOTE:=$(env_get CODEBASE_GIT_REMOTE)}"
+: "${API_AUTH_TOKEN:=$(env_get API_AUTH_TOKEN)}"
 
 REPO_PATH="${CODEBASE_REPO_PATH:?CODEBASE_REPO_PATH must be set}"
 GIT_BRANCH="${CODEBASE_GIT_BRANCH:-master}"
@@ -88,12 +92,9 @@ for attempt in $(seq 1 "$MAX_WAITS"); do
     # placeholder-mismatch bug logged "Nightly sync complete" over an error body
     # and nobody was alerted
     log "INCREMENTAL REINDEX FAILED — error in response"
-    SAFE_RESP=$(echo "$RESPONSE" | head -c 400 | tr -d '"')
-    docker exec oncall-backend python -c "
-from app.core.notifications import send_email
-send_email(subject='[codegraph ALERT] Nightly incremental reindex FAILED',
-           body_html='<div>The incremental ingest returned an error — the index stays behind HEAD until fixed. Response: <pre>${SAFE_RESP}</pre></div>')
-" >> "$LOG" 2>&1 || true
+    SAFE_RESP=$(echo "$RESPONSE" | head -c 400 | sed 's/&/\&amp;/g; s/</\&lt;/g')
+    send_alert "[codegraph ALERT] Nightly incremental reindex FAILED" \
+        "The incremental ingest returned an error — the index stays behind HEAD until fixed. Response: <pre>${SAFE_RESP}</pre>" >> "$LOG" 2>&1 || true
     exit 1
 done
 

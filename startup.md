@@ -146,7 +146,7 @@ Properties: a failed build never deploys (old image keeps running), doc-only
 commits converge without a restart (identical image, just tagged), and every
 deploy is email-logged with its SHA.
 
-Manual rollback: `docker tag on-call-assistance-backend:last-good on-call-assistance-backend:latest && docker compose up -d backend`
+Manual rollback: `BACKEND_IMAGE=on-call-assistance-backend:last-good docker compose up -d --no-build backend` (auto-deploy already rolls back on its own when health or smoke fails)
 
 Deploy logs: `logs/gitops.log` + `logs/auto-deploy.log`.
 

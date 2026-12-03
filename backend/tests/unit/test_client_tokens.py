@@ -113,3 +113,48 @@ class AdminUserKeyEndpointsTestCase(unittest.TestCase):
             with self.assertRaises(Exception) as ctx:
                 self.admin.revoke_user_key(req, 999999)
             self.assertEqual(getattr(ctx.exception, "status_code", None), 404)
+
+    def test_admin_bucket_not_consumed_on_success(self):
+        """Successful admin auth must not spend the brute-force bucket — the
+        Grafana panel polls; it used to lock its own admin out after 10 calls."""
+        from app.core import token_bucket
+
+        ip = "10.0.0.77"
+        token_bucket._REGISTRY.pop(f"admin-login:{ip}", None)
+        try:
+            with patch("app.core.config.settings.admin_panel_token", "sekret"):
+                for _ in range(25):
+                    self.admin.list_user_keys(self._req("sekret", ip))
+                # failures DO spend it: 10 wrong tokens exhaust the bucket...
+                for _ in range(10):
+                    with self.assertRaises(Exception) as ctx:
+                        self.admin.list_user_keys(self._req("wrong", ip))
+                    self.assertEqual(getattr(ctx.exception, "status_code", None), 401)
+                # ...after which even the right token is refused (locked out)
+                with self.assertRaises(Exception) as ctx:
+                    self.admin.list_user_keys(self._req("sekret", ip))
+                self.assertEqual(getattr(ctx.exception, "status_code", None), 429)
+        finally:
+            token_bucket._REGISTRY.pop(f"admin-login:{ip}", None)
+
+
+class PostgresRepoCachingTestCase(unittest.TestCase):
+    """The Postgres repo carries the _schema_ready flag — a fresh instance
+    per call re-ran CREATE TABLE on every authenticated request."""
+
+    def setUp(self):
+        import app.core.client_tokens as ct
+
+        ct._pg_repos.clear()
+        self.ct = ct
+
+    def tearDown(self):
+        self.ct._pg_repos.clear()
+
+    def test_repo_reused_per_dsn(self):
+        with patch("app.core.config.settings.client_tokens_backend", "postgres"):
+            with patch("app.core.config.settings.postgres_dsn", "postgresql://invalid.invalid/a"):
+                first = self.ct.get_client_token_repository()
+                self.assertIs(first, self.ct.get_client_token_repository())
+            with patch("app.core.config.settings.postgres_dsn", "postgresql://invalid.invalid/b"):
+                self.assertIsNot(first, self.ct.get_client_token_repository())

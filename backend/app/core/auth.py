@@ -1,5 +1,6 @@
 """Simple bearer token auth middleware for API routes."""
 
+import asyncio
 import hmac
 import logging
 
@@ -50,9 +51,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
             elif provided:
                 # Per-user keys are accepted on the REST surface too — one
                 # credential per person, revocable without rotating everyone.
+                # Off the event loop: the Postgres lookup blocks.
                 from app.core.client_tokens import resolve_user_token
 
-                if resolve_user_token(provided) is not None:
+                user = await asyncio.to_thread(resolve_user_token, provided)
+                if user is not None:
+                    # attribution for feedback votes (dedupe / daily caps)
+                    request.state.user = user
                     ok = True
             if ok:
                 return await call_next(request)

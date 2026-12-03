@@ -17,12 +17,17 @@ RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuse
 COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
-# langfuse is optional (tracing), installed separately due to httpx version conflict with fastmcp
-RUN pip install --no-cache-dir langfuse==3.0.0 || echo "langfuse optional dep skipped"
+# langfuse is optional (tracing, LANGFUSE_ENABLED) and NOT in the hash-locked
+# requirements (its httpx pin conflicts with fastmcp), so it is opt-in at build
+# time: --build-arg INSTALL_LANGFUSE=true. The default image installs only
+# hash-verified packages. A failed opt-in install fails the build.
+ARG INSTALL_LANGFUSE=false
+RUN if [ "$INSTALL_LANGFUSE" = "true" ]; then pip install --no-cache-dir langfuse==3.0.0; fi
 
 COPY backend/app ./app
 
-# Preload embedding model with pinned revision
+# Preload the embedding model at build time (latest revision on the HF hub at
+# build time — NOT revision-pinned; the HF download is not hash-checked here).
 RUN python -c "from sentence_transformers import SentenceTransformer; _ = SentenceTransformer('BAAI/bge-base-en-v1.5')"
 
 # Cache dir for HuggingFace models

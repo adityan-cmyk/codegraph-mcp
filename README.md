@@ -35,10 +35,10 @@ An interactive version of this diagram lives in [docs/architecture.html](docs/ar
 | Service | Purpose | Port | Profile |
 |---|---|---|---|
 | `backend` | FastAPI REST + stateless MCP server (bearer auth, token-bucket rate limiting, Redis query cache, per-user key form in Grafana) | 8000, 8002 | core |
-| `postgres` | Snapshots, feedback, build registry | 5433 | core |
-| `redis` | Query cache (tagged, compressed), token buckets | 6380 | core |
-| `neo4j` | Code dependency graph (generation-tagged, zero-downtime rebuild) | 7474/7687 | core |
-| `weaviate` | Vector search (shadow collections, zero-downtime rebuild) | 8080 | core |
+| `postgres` | Snapshots, feedback, build registry | 127.0.0.1:5433 | core |
+| `redis` | Query cache (tagged, compressed), token buckets | 127.0.0.1:6380 | core |
+| `neo4j` | Code dependency graph (generation-tagged, zero-downtime rebuild) | 127.0.0.1:7474/7687 | core |
+| `weaviate` | Vector search (shadow collections, zero-downtime rebuild) | 127.0.0.1:8080 | core |
 | `reranker` | Cross-encoder rerank sidecar — **opt-in** (`--profile reranker`): measured MRR 0.49→0.395 on the golden set, off by default | — (internal) | reranker |
 | `ollama` | Decision model for feedback quality gate (digest-pinned copy) | — | ollama |
 | `prometheus` | Metrics TSDB, 10s scrape, 30d retention | — (internal) | observability |
@@ -71,7 +71,7 @@ SMTP_PASSWORD=your-app-password
 SMTP_TO=["you@gmail.com"]
 ```
 
-Note: `.env` is bash-sourced by cron scripts under `set -euo pipefail` — JSON values must be compact (no spaces after commas).
+Note: cron scripts never `source` `.env` — they read single keys (`KEY=value`, one per line, one optional pair of surrounding quotes stripped) via `scripts/common.sh`. Compose runs the backend with `ENVIRONMENT=production` unless `.env` sets `ENVIRONMENT=local`, so unset auth tokens make it refuse to start.
 
 ### 2. Start everything
 
@@ -130,16 +130,16 @@ The full workflow (including the server-side `pr_review` prompt) is described in
 
 Agent feedback doesn't just tune rankings — tool-behavior findings become code fixes automatically. Weekly (Mon 06:00, or `scripts/findings-to-pr.sh` on demand), a headless coding agent (`opencode run`) fixes accepted findings and delivers a **verified PR** that a human only reviews and merges.
 
-**Sandbox** — the agent's entire world is a fresh disposable clone under `/home/adi/sandbox/`, deleted after every run. It never touches this checkout, other repos, backups, ssh keys, or `.env` — *reading* `.env` is tracked and forbidden the same as writing it (integrity manifest with atime). Any touch outside the sandbox: alert email, no PR.
+**Sandbox** — the agent's entire world is a fresh disposable clone under `CODEGRAPH_SANDBOX`, deleted after every run. It never touches this checkout, other repos, backups, ssh keys, or `.env` — *reading* `.env` is tracked and forbidden the same as writing it (integrity manifest with atime). Any touch outside the sandbox: alert email, no PR.
 
 **Five gates before a PR exists**:
 1. Full unit suite green (host-enforced)
 2. **Core contracts** green — contract drift, snapshot round-trip, auth paths, rate limits, registry pin. A core failure means a main-app entity changed → escalation email, no auto-PR, human verifies
-3. **Red→green proof** — every `test_fix_*` regression test the agent added must fail on the base commit and pass on the branch
-4. **Verifier agent** re-reproduces each finding's reported scenario → `FIXED / STILL BROKEN` verdicts in the PR body
+3. **Existing tests untouched + red→green proof** — pre-existing files under `backend/tests` may not change; every `test_fix_*` the agent added (exact node id) must fail on the base commit with an assertion failure and pass on the branch
+4. **Verifier agent** judges each finding → any `STILL BROKEN` or missing verdict blocks the PR; verdicts go in the PR body
 5. Integrity manifest unchanged outside the sandbox
 
-**Hygiene** — the agent cannot push or open PRs (the orchestrator does, after gates); branches are `autofix/<date>`; commits carry code only (agent artifacts stay in local `logs/autofix/`); the PR description is secret-scrubbed, with any config needs under **"Proposed .env additions"** for manual application. Full design: [docs/operations.md](docs/operations.md#autofix-agent-findings--verified-pr).
+**Hygiene** — the agent gets no docker access and all tests run through a trusted copy of `run-tests.sh`; feedback text is fenced as untrusted data in the prompt. The agent cannot push or open PRs (the orchestrator does, after gates); branches are `autofix/<date>`; commits carry code only (agent artifacts stay in local `logs/autofix/`); the PR description is secret-scrubbed, with any config needs under **"Proposed .env additions"** for manual application. Full design: [docs/operations.md](docs/operations.md#autofix-agent-findings--verified-pr).
 
 **Bring your own machine/agent** — nothing about a specific user or agent is hardcoded. Defaults are portable; override per machine:
 
